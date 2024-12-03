@@ -1,220 +1,158 @@
-# NetCreep - Network Monitoring Tool
+# NetCreep 🕸️🔍
 
-## Overview
-NetCreep is a real-time network monitoring and analysis tool built with Django. It provides system resource monitoring, packet sniffing, and network analysis capabilities through an intuitive web interface.
+## Network Monitoring and Analysis Toolkit
 
-## Features
-- **Real-time System Monitoring**
-  - CPU usage tracking
-  - Memory utilization
-  - Disk usage monitoring
-  - Network traffic analysis
+### Overview
+NetCreep is an advanced, open-source network monitoring tool designed for comprehensive network traffic analysis, security monitoring, and performance tracking.
 
-- **Packet Sniffing**
-  - Real-time packet capture
-  - Protocol analysis
-  - Traffic source/destination tracking
-  - Last 1000 packets history (Can be adjusted)
+![Build Status](https://img.shields.io/badge/build-passing-brightgreen)
+![Python Version](https://img.shields.io/badge/python-3.9+-blue)
+![License](https://img.shields.io/badge/license-MIT-green)
 
-- **Interactive Dashboard**
-  - Real-time updates via WebSocket
-  - Visual metrics representation
-  - System resource graphs
-  - Network activity feed
+### 🌟 Key Features
+- Real-time network packet capture
+- Multi-interface monitoring
+- Advanced protocol analysis
+- Anomaly detection
+- Customizable alerting
+- Web-based dashboard
+- Secure authentication
+- Performance metrics tracking
 
-- **Anomaly Detection**
-  - System resource anomalies
-  - Network traffic spikes
-  - Alert system
+### 🚀 Quick Start
 
-## Prerequisites
-- Python 3.8+
-- Django 4.2+
-- PostgreSQL (recommended) or SQLite
-- Required Python packages:
-```
-django
-channels
-daphne
-psutil
-scapy
-```
+#### Prerequisites
+- Python 3.9+
+- Linux/macOS (recommended)
+- Network interfaces for packet capture
 
-## Environment Variables
-
-Create a `.env` file in the root directory with the following variables:
-
-### Required Variables
-- `SECRET_KEY`: Django secret key
-- `DB_NAME`: Database name
-- `DB_USER`: Database username
-- `DB_PASSWORD`: Database password
-
-### Optional Variables
-- `DEBUG`: Set to 'True' for development (default: False)
-- `ALLOWED_HOSTS`: Comma-separated list of allowed hosts
-- `DB_ENGINE`: Database engine (default: django.db.backends.postgresql)
-- `DB_HOST`: Database host (default: localhost)
-- `DB_PORT`: Database port (default: 5432)
-- `EMAIL_BACKEND`: Email backend (default: console backend)
-- `CAPTURE_INTERFACE`: Network interface for packet capture
-- `MAX_PACKET_STORE`: Maximum number of packets to store
-- `ALERT_CLEANUP_DAYS`: Days to keep alert history
-
-
-## Installation
-
-1. Clone the repository:
-```
-git clone https://github.com/yourusername/netcreep.git
+#### Installation
+```bash
+# Clone the repository
+git clone https://github.com/Tamzeni/NetCreep.git
 cd netcreep
-```
 
-2. Create and activate a virtual environment:
-```
-python -m venv .venv
-# On Windows:
-.venv\Scripts\activate
-# On Unix or MacOS:
+# Create virtual environment
+python3 -m venv .venv
 source .venv/bin/activate
-```
 
-3. Install required packages:
-```
+# Install dependencies
 pip install -r requirements.txt
-```
 
-4. Configure the database:
-```
-python manage.py makemigrations
+# Setup database
 python manage.py migrate
-```
-
-5. Create a superuser:
-```
 python manage.py createsuperuser
 ```
 
-## Running the Application
-
-1. Start the Daphne server:
+### 🔧 Configuration
+Customize your monitoring setup in `.env`:
 ```
-daphne netcreep.asgi:application
-```
+# Network Interfaces
+NETCREEP_CAPTURE_INTERFACES=eth0,lo
 
-2. Access the application:
-- Open your web browser and navigate to `http://localhost:8000`
-- Admin interface is available at `http://localhost:8000/admin`
+# Packet Filtering
+NETCREEP_PACKET_FILTER=tcp port 80 or udp
 
-## Usage
-
-### Dashboard
-- View real-time system metrics
-- Monitor network traffic
-- Track resource utilization
-
-### Packet Sniffing
-1. Navigate to the packet sniffing control page
-2. Click "Start Sniffing" to begin capturing packets
-3. View captured packets in real-time
-4. Click "Stop Sniffing" to end capture
-
-### System Monitoring
-- Real-time resource usage tracking
-- Historical data viewing
-- Anomaly detection and alerts
-
-## Project Structure
-```
-netcreep/
-├── manage.py
-├── netcreep/
-│   ├── __init__.py
-│   ├── asgi.py
-│   ├── settings.py
-│   ├── urls.py
-│   └── wsgi.py
-├── monitor/
-│   ├── __init__.py
-│   ├── admin.py
-│   ├── apps.py
-│   ├── consumers.py
-│   ├── models.py
-│   ├── routing.py
-│   ├── sniffer.py
-│   ├── system_monitor.py
-│   ├── urls.py
-│   └── views.py
-└── templates/
-    └── monitor/
-        ├── dashboard.html
-        └── other templates...
+# Security Settings
+TWO_FACTOR_ENABLED=true
+RATE_LIMIT_REQUESTS=100
 ```
 
-## Configuration
+### 🖥️ Running the Application
+```bash
+# Development Server
+python manage.py runserver
 
-### Environment Variables
-Create a `.env` file in the root directory:
-```
-DEBUG=True
-SECRET_KEY=your-secret-key
-ALLOWED_HOSTS=localhost,127.0.0.1
-DATABASE_URL=your-database-url
+# Production (Gunicorn)
+gunicorn netcreep.wsgi:application
 ```
 
-### Database Configuration
-Default configuration uses SQLite. For PostgreSQL, update `settings.py`:
+### 📊 Dashboard Features
+- Real-time packet capture visualization
+- Network traffic analysis
+- Protocol distribution charts
+- Top network talkers
+- Anomaly detection alerts
+
+### 🔒 Security
+- Role-based access control
+- Two-factor authentication
+- Rate limiting
+- IP whitelisting
+- Secure packet processing
+
+### 🧪 Testing
+```bash
+# Run tests
+python -m pytest
+
+# Code quality checks
+flake8 .
+black --check .
 ```
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'your_db_name',
-        'USER': 'your_db_user',
-        'PASSWORD': 'your_db_password',
-        'HOST': 'localhost',
-        'PORT': '5432',
-    }
-}
-```
 
-## Security Considerations
-- Run with appropriate permissions for packet capture
-- Secure the admin interface
-- Use HTTPS in production
-- Regularly update dependencies
-- Monitor system resource usage
+### 🤝 Contributing
+See `CONTRIBUTING.md` for contribution guidelines.
 
-## Contributing
-1. Fork the repository
-2. Create a feature branch
-3. Commit your changes
-4. Push to the branch
-5. Create a Pull Request
+### 📜 Ethical Use
+NetCreep is designed for legitimate network monitoring. Always obtain proper consent and follow legal guidelines.
 
-## License
-This project is licensed under the MIT License - see the LICENSE file for details.
+### 📦 Dependencies
+- Django
+- Scapy
+- Channels
+- Bootstrap
+- psutil
 
-## Acknowledgments
-- Django framework
-- Channels for WebSocket support
-- Scapy for packet capture
-- psutil for system monitoring
+### 📝 License
+MIT License
 
-## Support
-For support, please open an issue in the GitHub repository or contact [your-email].
+### 🌐 Community
+- Issues: [GitHub Issues](https://github.com/Tamzeni/NetCreep/issues)
+- Discussions: [GitHub Discussions](https://github.com/Tamzeni/NetCreep/discussions)
 
-## Roadmap
-- Enhanced network analysis
-- Advanced alert system
-- Historical data visualization
-- Security features
-- UI/UX improvements
+### 🏆 Acknowledgments
+- Open-source community
+- Network security researchers
+- Django and Python ecosystems
 
-## Authors
-- Your Name - Initial work - [YourGitHub]
+### 🔐 Configuration Guide
 
-## Version History
-- 0.1.0
-  - Initial Release
-  - Basic monitoring features
-  - Real-time dashboard
+#### Environment Setup
+1. Copy `.env.example` to `.env`
+2. Fill in the required configuration values
+
+#### Key Configuration Parameters
+- `SECRET_KEY`: Generate a unique, secure secret key
+- `DEBUG`: Set to `False` in production
+- `ALLOWED_HOSTS`: Configure allowed host domains
+- `DATABASE_URL`: Set up your PostgreSQL connection
+- `EMAIL_*`: Configure SMTP settings for alerts
+- `CAPTURE_INTERFACES`: Define network interfaces to monitor
+- `SECURITY_*`: Set up CORS and CSRF protection
+- `ALLOWED_IP_RANGES`: Whitelist IP ranges for access
+
+#### Security Best Practices
+- Never commit `.env` to version control
+- Use strong, unique passwords
+- Enable two-factor authentication
+- Regularly rotate secrets and credentials
+- Use environment-specific configurations
+
+#### Sensitive Configuration Placeholders
+Replace the following placeholders with your actual values:
+- `REPLACE_WITH_STRONG_PASSWORD`: Use a complex, unique password
+- `your-email@example.com`: Your monitoring email
+- `your-app-specific-password`: App-specific SMTP password
+
+#### Two-Factor Authentication
+Enable two-factor authentication by setting `TWO_FACTOR_ENABLED=True`
+
+#### Logging Configuration
+- `LOGGING_LEVEL`: Set logging verbosity (DEBUG, INFO, WARNING, ERROR)
+- `LOGGING_FILE`: Specify log file path
+
+#### Rate Limiting
+Configure rate limiting to prevent abuse:
+- `RATE_LIMIT_REQUESTS`: Maximum requests per period
+- `RATE_LIMIT_PERIOD`: Time period in seconds
