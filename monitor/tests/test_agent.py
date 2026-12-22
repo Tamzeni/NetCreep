@@ -560,6 +560,25 @@ class ProcessTest(SimpleTestCase):
 
         self.assertEqual(deeper(2_500), 0)
 
+    def test_stop_signals_in_quick_succession(self):
+        """sudo passes on the signal that the agent got already. With a lock in the handler this hangs."""
+        with tempfile.TemporaryDirectory() as folder:
+            env = os.environ | {"NETCREEP_DATA_DIR": folder}
+            command = [sys.executable, "manage.py"]
+            subprocess.run([*command, "migrate", "-v", "0"], cwd=settings.BASE_DIR, env=env, check=True)  # noqa: S603
+            with subprocess.Popen(  # noqa: S603
+                [*command, "agent"], cwd=settings.BASE_DIR, env=env, stderr=subprocess.PIPE, text=True
+            ) as agent:
+                self.addCleanup(agent.kill)
+                self.assertIn("Agent started", agent.stderr.readline())
+                for _ in range(200):
+                    agent.terminate()
+                try:
+                    self.assertIn("Agent stopped", agent.communicate(timeout=20)[1])
+                except subprocess.TimeoutExpired:
+                    agent.kill()
+                    self.fail("the agent hangs")
+
 
 class CaptureTest(SimpleTestCase):
     def test_failing_reads_do_not_spin(self):

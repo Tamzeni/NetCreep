@@ -184,7 +184,7 @@ class Agent:
         self.capture_retry = 0
         self.missing = []  # chosen interfaces that are not connected right now
         self.live_since = AgentStatus.load().live_since
-        self.stopping = threading.Event()
+        self.stopping = False
         self.samples = []  # system readings since the last full minute
         self.minute = int(time.time() // 60)
         self.counters = None
@@ -589,11 +589,15 @@ class Agent:
         except BlockingIOError:
             raise SystemExit("Another agent is already running on this database.") from None
         for name in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(name, lambda *_: self.stopping.set())
+            # Not an Event: sudo passes signals on, and a second one while the first is setting it would wait forever.
+            signal.signal(name, lambda *_: setattr(self, "stopping", True))
         logger.info("Agent started")
         self.sample()
         reported = time.monotonic()
-        while not self.stopping.wait(1):
+        while True:
+            time.sleep(1)
+            if self.stopping:
+                break
             try:
                 self.step()
                 now = time.monotonic()

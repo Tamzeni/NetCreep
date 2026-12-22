@@ -2,6 +2,13 @@
 
 Versions follow [semantic versioning](https://semver.org).
 
+## 1.0.1 - 2026-12-22
+
+### Fixed
+
+- The agent could hang when it was stopped, and then had to be killed before it could start again. It took two stop
+  signals in quick succession, which `sudo` can send.
+
 ## 1.0.0 - 2026-12-22
 
 A rewrite. Nothing of the 0.1.0 database can be carried over.
