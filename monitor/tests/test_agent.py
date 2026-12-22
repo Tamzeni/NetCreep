@@ -4,8 +4,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import timedelta
 from importlib import import_module
 from io import StringIO
@@ -264,6 +265,13 @@ class StoreTest(TestCase):
         self.agent.store_waiting()
         self.assertEqual(Alert.objects.filter(kind="device").count(), 15)
         self.assertFalse(Alert.objects.filter(kind="flood").exists())
+        used = self.agent.added.copy()
+        self.assertEqual(used.total(), 16)
+        self.agent.queue.put(parse(tcp(), self.now))
+        with mock.patch.object(self.agent, "report_trouble", side_effect=OSError("disk full")):
+            self.assertRaises(OSError, self.agent.store_waiting)
+        self.assertEqual(self.agent.added, used, "what was stored before still counts")
+        self.assertEqual(len(alerts.opened["device"]), 15)
 
     def read(self, write, *packets):
         with tempfile.TemporaryDirectory() as folder, mock.patch("pathlib.Path.exists", return_value=True):
@@ -290,9 +298,18 @@ class StoreTest(TestCase):
         self.assertEqual(Device.objects.get().mac, LAPTOP)
 
     def test_import_says_when_its_packets_will_not_stay(self):
-        self.assertNotIn("to keep", self.read(wrpcap, Ether(tcp())))
+        self.assertNotIn("will stay", self.read(wrpcap, Ether(tcp())))
         Config.objects.update(max_packets=1)
-        self.assertIn("more than the 1 packets to keep", self.read(wrpcap, Ether(tcp())))
+        self.assertIn("the newest 1 packets", self.read(wrpcap, Ether(tcp())))
+        Config.objects.update(max_packets=1000)
+        (old := Ether(tcp())).time = time.time() - 31 * 86400
+        self.assertIn("nothing older than 30 days", self.read(wrpcap, old))
+
+    def test_import_of_a_scan_says_what_it_left_out(self):
+        """In a file nothing gets its turn in the next minute, so not even an empty database may keep quiet."""
+        with mock.patch.object(agent_module, "NEW_DEVICES", 2):
+            self.read(wrpcap, *(Ether(arp(f"10.0.0.{n}", f"02:00:00:00:01:{n:02x}")) for n in range(4)))
+        self.assertEqual((Device.objects.count(), Alert.objects.get().kind), (2, "flood"))
 
     def test_import_of_a_damaged_file(self):
         good, bad = Ether(tcp()), Ether(tcp())
@@ -450,16 +467,17 @@ class MinuteTest(TestCase):
             self.assertEqual(AgentStatus.load().error, "")
 
     def test_without_a_network(self):
-        def card(up, flags):
-            return mock.Mock(isup=up, flags=flags)
+        def address(text):
+            (found := mock.Mock(address=text)).family.name = "AF_INET6" if ":" in text else "AF_INET"
+            return [found]
 
-        stats = {"lo": card(True, "up,loopback,running"), "eth9": card(False, "broadcast")}
-        address = [mock.Mock(family=mock.Mock())]
-        address[0].family.name = "AF_INET"
+        # A Mac has interfaces like awdl0 up at all times.
+        addresses = {"lo": address("127.0.0.1"), "awdl0": address("fe80::1%awdl0"), "eth9": address("192.168.1.20")}
+        stats = {name: mock.Mock(isup=name != "eth9") for name in addresses}
         with (
             mock.patch.multiple(Capture, start=mock.DEFAULT, stop=mock.DEFAULT, is_alive=lambda self: True),
             mock.patch.object(psutil, "net_if_stats", return_value=stats),
-            mock.patch.object(psutil, "net_if_addrs", return_value=dict.fromkeys(stats, address)),
+            mock.patch.object(psutil, "net_if_addrs", return_value=addresses),
         ):
             for chosen, error in (
                 ([], "This machine has no network connection."),
@@ -471,10 +489,13 @@ class MinuteTest(TestCase):
                 self.agent.report(1)
                 status = AgentStatus.load()
                 self.assertEqual((status.capturing, status.error), (["lo"] if chosen == ["lo"] else [], error))
+                Traffic.objects.all().delete()
+                self.agent.finish_minute(self.minute)
+                self.assertEqual(Traffic.objects.exists(), chosen == ["lo"], "nobody listened, so nothing is known")
 
     def test_a_quiet_minute_is_told_from_one_nobody_recorded(self):
         self.agent.finish_minute(self.minute - 2)
-        self.agent.capture = mock.Mock(**{"is_alive.return_value": True})
+        self.agent.capture = mock.Mock(names=["en0"], **{"is_alive.return_value": True})
         for _ in range(2):
             self.agent.finish_minute(self.minute - 1)
         self.assertEqual(list(Traffic.objects.values_list("minute", "bytes")), [(self.minute - 1, 0)])
@@ -582,6 +603,19 @@ class AlertTest(TestCase):
 
     def test_every_kind_at_its_limit_fits_the_queue(self):
         self.assertGreaterEqual(alerts.waiting._initial_value, len(Alert.Kind.values) * (alerts.MAX_NEW + 1))
+
+    def test_a_dead_mail_server_does_not_hold_up_stopping(self):
+        done, stuck = [], threading.Event()
+        self.addCleanup(stuck.set)
+        with mock.patch.object(alerts, "sender", ThreadPoolExecutor(1)) as sender:
+            sender.submit(time.sleep, 0.2)
+            sender.submit(done.append, "sent")
+            alerts.finish_sending(5)
+            self.assertEqual(done, ["sent"])
+        with mock.patch.object(alerts, "sender", ThreadPoolExecutor(1)) as sender:
+            waiting = [sender.submit(stuck.wait) for _ in range(3)]
+            alerts.finish_sending(0.1)
+            self.assertEqual([f.cancelled() for f in waiting], [False, True, True])
 
     def test_waiting_notifications_are_limited(self):
         with (

@@ -12,6 +12,7 @@ import threading
 import time
 from collections import Counter
 from datetime import UTC, datetime, timedelta
+from ipaddress import ip_address
 
 import psutil
 import scapy.layers.inet6  # noqa: F401 - registers the kinds of link, the interfaces and the capture socket
@@ -21,7 +22,7 @@ from django.db.models import F, Max, Min
 from scapy.config import conf
 from scapy.utils import RawPcapReader
 
-from .alerts import opened, raise_alert, stretch
+from .alerts import finish_sending, opened, raise_alert, stretch
 from .detect import Blocklist, Detector, Finding, flood, is_lan
 from .models import (
     AgentStatus,
@@ -72,16 +73,24 @@ def find_default_interface():
         logger.exception("Could not work out the default interface")
 
 
-def interfaces(loopback=True):
-    """Interfaces that are up and have an address, the default one first."""
+def leads_somewhere(address):
+    """Not the machine itself, nor an address that an interface gives itself without any network."""
+    ip = ip_address(address.split("%")[0])
+    return not (ip.is_loopback or ip.is_link_local)
+
+
+def interfaces(connected=False):
+    """Interfaces that are up and have an address, the default one first. Or only those connected to a network."""
     stats = psutil.net_if_stats()
     names = [
         name
         for name, addresses in psutil.net_if_addrs().items()
         if name in stats
         and stats[name].isup
-        and any(a.family.name in ("AF_INET", "AF_INET6") for a in addresses)
-        and (loopback or "loopback" not in stats[name].flags)
+        and any(
+            a.family.name in ("AF_INET", "AF_INET6") and (not connected or leads_somewhere(a.address))
+            for a in addresses
+        )
     ]
     default = str(getattr(conf.iface, "name", conf.iface))
     return sorted(names, key=lambda name: (name != default, name))
@@ -197,7 +206,8 @@ class Agent:
         minute = int(when.timestamp() // 60)
         self.added[table, minute] += 1
         count = self.added[table, minute]
-        if count == limit + 1 and not self.learning(when):
+        # In the first hour of capturing everything is new. A file is never read again, so there it matters.
+        if count == limit + 1 and not (self.live_since and self.learning(when)):
             raise_alert(flood(table), when)
         return count <= limit
 
@@ -383,7 +393,7 @@ class Agent:
     def sample(self):
         """Reads the machine's load and network speed."""
         now = time.monotonic()
-        wanted = self.capture.names if self.capture else interfaces(loopback=False)[:1]
+        wanted = self.capture.names if self.capture else interfaces(connected=True)[:1]
         nics = psutil.net_io_counters(pernic=True)
         totals = [sum(getattr(nics[n], f) for n in wanted if n in nics) for f in ("bytes_recv", "bytes_sent")]
         rates = [0, 0]
@@ -403,7 +413,7 @@ class Agent:
 
     def finish_minute(self, minute):
         """Files the average of the past minute, checks the rules against it and tidies up."""
-        if self.capture and self.capture.is_alive():  # a row even without traffic, or it looks like nobody listened
+        if self.capturing():  # a row even without traffic, or it looks like nobody listened
             Traffic.objects.get_or_create(minute=minute, protocol="TCP")
         if self.samples:
             averages = {k: statistics.fmean(s[k] for s in self.samples) for k in self.samples[0]}
@@ -487,10 +497,10 @@ class Agent:
         """Starts, stops or restarts the capture to match what the web interface asks for."""
         self.config = Config.load()
         self.reload_blocklist()
-        present = psutil.net_if_stats()
+        present = psutil.net_if_stats()  # macOS calls a port up that has no cable in it
         self.missing = [name for name in self.config.interfaces if name not in present or not present[name].isup]
         names = [name for name in self.config.interfaces if name in present]
-        names = names or ([] if self.missing else interfaces(loopback=False)[:1])
+        names = names or ([] if self.missing else interfaces(connected=True)[:1])
         wanted = None if self.config.paused or not names else (names, self.config.bpf)
         running = self.capture and (self.capture.names, self.capture.bpf)
         failed = self.capture and not self.capture.is_alive()
@@ -512,9 +522,13 @@ class Agent:
                 break
         return records
 
+    def capturing(self):
+        """The interfaces it is listening on right now."""
+        alive = self.capture and self.capture.is_alive()
+        return [name for name in self.capture.names if name not in self.missing] if alive else []
+
     def report(self, seconds):
         capture = self.capture
-        alive = bool(capture and capture.is_alive())
         problems = [f"{name} is not connected." for name in self.missing]
         if capture and capture.error:
             problems.append(capture.error)
@@ -529,7 +543,7 @@ class Agent:
             pk=1,
             defaults={
                 "heartbeat": time.time(),
-                "capturing": [name for name in capture.names if name not in self.missing] if alive else [],
+                "capturing": self.capturing(),
                 "available": interfaces(),
                 "error": "" if self.config.paused else " ".join(problems),
                 "live": self.live,
@@ -556,11 +570,13 @@ class Agent:
                 self.live_since = moment(self.batch[0].time)
                 AgentStatus.objects.update_or_create(pk=1, defaults={"live_since": self.live_since})
         self.tries -= 1
+        added, alerts = self.added.copy(), {kind: times.copy() for kind, times in opened.items()}
         try:
             self.store(self.batch, self.trouble)
         except Exception:
-            self.added.clear()  # nothing of it was stored, so it used up none of the limits
+            self.added = added  # nothing of it was stored, so it used up none of the limits
             opened.clear()
+            opened.update(alerts)
             if self.tries:
                 raise
             logger.exception("Giving up on %d packets", len(self.batch))
@@ -593,6 +609,7 @@ class Agent:
             except Exception:
                 logger.exception("Could not store the last packets, trying again")
         AgentStatus.objects.filter(pk=1).update(heartbeat=0, capturing=[])
+        finish_sending()
         logger.info("Agent stopped")
 
     def read(self, path):

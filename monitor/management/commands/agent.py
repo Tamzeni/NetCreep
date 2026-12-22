@@ -1,4 +1,8 @@
+from datetime import timedelta
+
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Min
+from django.utils import timezone
 
 from monitor.agent import Agent
 from monitor.models import Config, Packet
@@ -27,10 +31,11 @@ class Command(BaseCommand):
                 "(tcpdump -i any), loopback and plain IP captures."
             )
         self.stdout.write(f"Imported {understood} of {total} packets from {read}")
-        limit = Config.load().max_packets
-        if Packet.objects.count() > limit:
+        config, oldest = Config.load(), Packet.objects.aggregate(time=Min("time"))["time"]
+        old = oldest and oldest < timezone.now() - timedelta(days=config.keep_days)
+        if old or Packet.objects.count() > config.max_packets:
             self.stdout.write(
-                f"That makes more than the {limit} packets to keep. The agent soon removes the oldest, which may be "
-                "these. Totals, devices, sites and alerts stay. To study a file, raise the limit on the Settings page "
-                "first, or import it into an empty folder with NETCREEP_DATA_DIR."
+                f"Not all of it will stay. When the agent runs it keeps the newest {config.max_packets} packets, and "
+                f"nothing older than {config.keep_days} days. To study a file, import it into an empty folder with "
+                "NETCREEP_DATA_DIR, or raise both on the Settings page first."
             )

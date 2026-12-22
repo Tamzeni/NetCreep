@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import urllib.request
@@ -55,6 +56,13 @@ def send(*message):
         sender.submit(notify, *message).add_done_callback(lambda _: waiting.release())
     else:
         logger.error("Too many notifications are waiting. Dropped: %s", message[1])
+
+
+def finish_sending(seconds=5):
+    """Lets the last notifications go out, but a mail server that does not answer must not hold up stopping."""
+    with contextlib.suppress(TimeoutError):
+        sender.submit(int).result(seconds)
+    sender.shutdown(wait=False, cancel_futures=True)
 
 
 def channels():
