@@ -8,8 +8,8 @@
 </div>
 
 <dl class="tiles">
-  <div class="tile"><dt>Address</dt><dd>{{ device.ip|default:"-" }} <small class="mono">{{ device.mac }}</small></dd></div>
-  <div class="tile"><dt>Maker</dt><dd>{{ device.vendor|default:"Unknown" }} <small>{% if device.hostname %}Calls itself {{ device.hostname }}{% endif %}</small></dd></div>
+  <div class="tile words"><dt>Address</dt><dd>{{ device.ip|default:"-" }} <small class="mono">{{ device.mac }}</small></dd></div>
+  <div class="tile words"><dt>Maker</dt><dd>{{ device.vendor|default:"Unknown" }} <small>{% if device.hostname %}Calls itself {{ device.hostname }}{% endif %}</small></dd></div>
   <div class="tile"><dt>Received</dt><dd>{{ device.bytes_in|amount }}</dd></div>
   <div class="tile"><dt>Sent</dt><dd>{{ device.bytes_out|amount }}</dd></div>
   <div class="tile"><dt>Last seen</dt><dd>{% if device.online %}Online{% else %}Offline{% endif %} <small>{% if not device.online %}{{ device.last_seen|when }}{% endif %} First seen {{ device.first_seen|when }}</small></dd></div>

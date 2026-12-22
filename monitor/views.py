@@ -6,9 +6,11 @@ from functools import wraps
 from itertools import chain
 
 from django.contrib import messages
+from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
-from django.db.models import Avg, Count, F, Max, Q, Sum
+from django.db.models import Avg, Count, F, Max, Min, Q, Sum
+from django.db.models.functions import Least
 from django.http import Http404, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
@@ -95,7 +97,8 @@ def dashboard(request):
 
 @require_safe
 def devices(request):
-    return render(request, "devices.html", {"devices": Device.objects.order_by("known", "-last_seen")})
+    page = Paginator(Device.objects.order_by("known", "-last_seen", "pk"), 100).get_page(request.GET.get("page"))
+    return render(request, "devices.html", {"page": page})
 
 
 def device(request, pk):
@@ -149,7 +152,11 @@ def traffic(request):
         return rows.aggregate(bytes=Sum("bytes", default=0), packets=Sum("packets", default=0))
 
     current, before = totals(now - span, now), totals(now - 2 * span, now - span)
-    change = {k: round(100 * (current[k] - before[k]) / before[k]) if before[k] else None for k in current}
+    first = Traffic.objects.aggregate(minute=Min("minute"))["minute"]
+    comparable = first is not None and first <= now - 2 * span + 1  # or it would be measured against a part
+    change = {
+        k: round(100 * (current[k] - before[k]) / before[k]) if comparable and before[k] else None for k in current
+    }
 
     protocols = (
         Traffic.objects.filter(minute__gt=now - span)
@@ -157,27 +164,35 @@ def traffic(request):
         .annotate(bytes=Sum("bytes"), packets=Sum("packets"))
         .order_by("-bytes")
     )
-    stored = Packet.objects.filter(time__gte=timezone.now() - timedelta(minutes=span))
-
-    def top(*fields, **where):
-        rows = stored.filter(**where).values(*fields)
-        rows = rows.annotate(bytes=Sum("size"), packets=Count("id")).order_by("-bytes")[:10]
-        return share(list(rows), "bytes")
-
     context = {
         "range": name,
         "ranges": RANGES,
         "current": current,
         "change": change,
         "protocols": share(list(protocols), "bytes"),
-        "sources": top("source"),
-        "destinations": top("destination"),
-        "ports": top("destination_port", "protocol", destination_port__isnull=False),
-        "oldest": Packet.objects.order_by("id").values_list("time", flat=True).first(),
-        "stored": stored.count(),
         "names": device_names(),
+        # Going through a million packets takes seconds, so not more than once a minute.
+        **cache.get_or_set(f"top-{name}", lambda: top_tables(span), 60),
     }
     return render(request, "traffic.html", context)
+
+
+def top_tables(span):
+    stored = Packet.objects.filter(time__gte=timezone.now() - timedelta(minutes=span))
+
+    def top(rows, *fields):
+        rows = rows.values(*fields).annotate(bytes=Sum("size"), packets=Count("id")).order_by("-bytes")[:10]
+        return share(list(rows), "bytes")
+
+    # The service sits on the lower of the two ports. The other one is made up for each connection.
+    ports = stored.annotate(port=Least("source_port", "destination_port")).filter(port__isnull=False)
+    return {
+        "sources": top(stored, "source"),
+        "destinations": top(stored, "destination"),
+        "ports": top(ports, "port", "protocol"),
+        "oldest": Packet.objects.order_by("id").values_list("time", flat=True).first(),
+        "stored": stored.count(),
+    }
 
 
 @require_safe

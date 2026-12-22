@@ -11,7 +11,8 @@ nothing anywhere unless you set up notifications.
 ## Features
 
 - **Devices** - every device it hears, with its maker, the name it gives itself, a name you give it, first and
-  last seen, and its traffic over time. A device it has not met before raises an alert.
+  last seen, and its traffic over time. A device it has not met before raises an alert, except in the first
+  hour, when everything it meets counts as known.
 - **Traffic** - speed by protocol over an hour, a day, a week or a month, compared with the time before, and the
   biggest senders, receivers and ports.
 - **Sites** - which site names each device asked for, read from DNS questions, the start of TLS connections and
@@ -23,7 +24,7 @@ nothing anywhere unless you set up notifications.
   is counted once, not repeated. Acknowledge, resolve or mute it, and add a note.
 - **Notifications** - by email or to a Slack, Mattermost or Discord webhook, from the severity you choose.
 - **Capture control** - pick the interfaces, set a tcpdump filter, pause and resume from the browser.
-- **Capture files** - import a `.pcap` or `.pcapng` file.
+- **Capture files** - import a `.pcap` or `.pcapng` file, from one interface or `tcpdump -i any`.
 - **Light and dark**, on a desktop or a phone, usable with a keyboard.
 
 ## What it can and cannot see
@@ -55,7 +56,7 @@ python3 -m venv .venv
 NetCreep is two processes. The web interface runs as you:
 
 ```sh
-.venv/bin/waitress-serve --listen=127.0.0.1:8000 netcreep.wsgi:application
+.venv/bin/python manage.py web
 ```
 
 The agent, which captures, needs administrator rights:
@@ -82,7 +83,7 @@ export NETCREEP_DATA_DIR=/tmp/netcreep-demo
 .venv/bin/python manage.py migrate
 .venv/bin/python manage.py demo
 .venv/bin/python manage.py createsuperuser
-.venv/bin/waitress-serve --listen=127.0.0.1:8000 netcreep.wsgi:application
+.venv/bin/python manage.py web
 ```
 
 ### A capture file
@@ -103,7 +104,7 @@ also manage accounts, under Users.
 
 **Opening it to other machines.** The commands above only listen on the machine itself, on purpose: the data says
 who visited what. To reach it from elsewhere use a VPN or an SSH tunnel, or put it behind a reverse proxy with HTTPS
-and set `NETCREEP_ALLOWED_HOSTS`, `NETCREEP_TRUSTED_ORIGINS` and `NETCREEP_HTTPS=true`.
+and set `NETCREEP_ALLOWED_HOSTS`, `NETCREEP_TRUSTED_ORIGINS`, `NETCREEP_TRUSTED_PROXY` and `NETCREEP_HTTPS=true`.
 
 **Your data** is in the `data` folder, readable by you alone. Delete the folder to start over.
 
@@ -121,6 +122,10 @@ flowchart LR
 The agent is the only part with administrator rights and it opens no port. The web interface has none, and the two
 meet only in the database. Frames are read by hand-written parsing that treats every byte as hostile, and the pages load
 nothing from other servers.
+
+Addresses and names on a network are easy to make up, so what they can add is limited: at most 100 new devices, 1000
+new sites and 20 new alerts are recorded one by one in a minute, and one alert sums up the rest. When packets come
+faster than the machine can follow, the dashboard says how many were missed.
 
 Built with [Django](https://www.djangoproject.com), [Scapy](https://scapy.net),
 [psutil](https://github.com/giampaolo/psutil), [Waitress](https://github.com/Pylons/waitress) and

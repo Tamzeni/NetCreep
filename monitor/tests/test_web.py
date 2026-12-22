@@ -1,14 +1,21 @@
 import csv
 import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 from io import StringIO
+from pathlib import Path
 from unittest import mock
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.core.management import CommandError, call_command
 from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
+from django.utils import timezone
 
 from monitor.models import AgentStatus, Alert, BlockEntry, Config, Device, Packet, Rule, Site
 from monitor.templatetags.netcreep import amount, short
@@ -102,8 +109,35 @@ class DemoTest(Web):
         self.assertIn("No packets match", self.text("packets", query="?address=10.9.9.9"))
         self.assertIn("Page 2 of", self.text("packets", query="?page=2"))
         self.assertIn("port=443&amp;page=2", self.text("packets", query="?port=443"), "paging keeps the filter")
+        Packet.objects.all().delete()
+        fields = {"time": timezone.now(), "protocol": "TCP", "destination": "203.0.113.7", "size": 60}
+        for source in ("10.0.0.1", "10.0.0.12", "fe80::1"):
+            Packet.objects.create(source=source, **fields)
+        for address, count in (("10.0.0.1", 1), ("10.0.0.", 2), ("FE80:0::1", 1), ("203.0.113.7", 3)):
+            self.assertIn(f"{count} packet", self.text("packets", query=f"?address={address}"), address)
         for bad in ("?port=x", "?address=';--", "?protocol=zz", "?page=zz"):
             self.text("packets", query=bad)
+
+    def test_many_devices_come_in_pages(self):
+        now = timezone.now()
+        Device.objects.bulk_create(Device(mac=str(n), first_seen=now, last_seen=now) for n in range(150))
+        self.assertIn("Page 1 of 2", self.text("devices"))
+
+    def test_traffic_tables(self):
+        Packet.objects.all().delete()
+        fields = {"time": timezone.now(), "protocol": "TCP", "size": 100}
+        Packet.objects.create(
+            source="10.0.0.1", source_port=50000, destination="203.0.113.7", destination_port=443, **fields
+        )
+        Packet.objects.create(
+            source="203.0.113.7", source_port=443, destination="10.0.0.1", destination_port=50000, **fields
+        )
+        text = self.text("traffic")
+        self.assertIn("?port=443&amp;protocol=TCP", text)
+        self.assertNotIn("port=50000", text, "only the service's side of a connection is a port of interest")
+        self.assertIn("No full 24h before it", text, "a day of data has nothing to compare with")
+        Packet.objects.all().delete()
+        self.assertIn("?port=443", self.text("traffic"), "remembered for a minute")
 
     def test_exports_follow_the_filter(self):
         count = Packet.objects.filter(protocol="ICMP").count()
@@ -209,6 +243,12 @@ class SettingsTest(Web):
         response = self.save(form="block", entries="fine.example.com\nnot a domain!")
         self.assertContains(response, "Line 2")
         self.assertEqual(BlockEntry.objects.count(), 2)
+        whole = "127.0.0.1 localhost\n127.0.0.1 localhost.localdomain\nfe80::1%lo0 localhost\n0.0.0.0 0.0.0.0\n"
+        self.save(form="block", entries=whole + "! an ad list\n0.0.0.0 a.example.net b.example.net")
+        self.assertEqual(BlockEntry.objects.filter(value__endswith="example.net").count(), 2)
+        self.assertEqual(BlockEntry.objects.count(), 4)
+        self.assertContains(self.save(form="block", entries="0.0.0.0/0"), "Line 1")
+        BlockEntry.objects.filter(value__endswith="example.net").delete()
         self.client.post(reverse("delete_block", args=[BlockEntry.objects.first().pk]))
         self.assertEqual(BlockEntry.objects.count(), 1)
 
@@ -251,6 +291,16 @@ class AccountTest(Web):
         self.assertEqual(self.sign_in("correct horse", "OWNER").status_code, 200)
         self.assertEqual(self.sign_in("correct horse", "guest").status_code, 302, "others are not locked out")
 
+    def test_other_failures_do_not_unlock_the_door(self):
+        for _ in range(5):
+            self.sign_in("wrong")
+        for number in range(400):
+            cache.set(f"login-{number}", 1)
+        self.assertEqual(self.sign_in("correct horse").status_code, 200)
+
+    def test_favicon_for_pages_that_are_not_ours(self):
+        self.assertEqual(self.client.get("/favicon.ico")["Location"], settings.STATIC_URL + "favicon.svg")
+
     def test_open_redirect(self):
         response = self.client.post(
             reverse("login") + "?next=//evil.example.com", {"username": "owner", "password": "correct horse"}
@@ -272,6 +322,47 @@ class AccountTest(Web):
         )
         self.guest.refresh_from_db()
         self.assertTrue(self.guest.check_password(new))
+
+
+class SetupTest(SimpleTestCase):
+    def run_settings(self, folder, code, **env):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("NETCREEP_")} | env
+        command = [sys.executable, "-c", f"from netcreep import settings as s; {code}"]
+        done = subprocess.run(  # noqa: S603
+            command,
+            env=env | {"NETCREEP_DATA_DIR": folder},
+            cwd=settings.BASE_DIR,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return done.stdout.strip()
+
+    def test_the_key_is_made_once_and_only_for_its_owner(self):
+        with tempfile.TemporaryDirectory() as parent:
+            folder = str(Path(parent, "data"))
+            first, second = (self.run_settings(folder, "print(s.SECRET_KEY)") for _ in range(2))
+            self.assertEqual(first, second)
+            self.assertGreaterEqual(len(first), 50)
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["secret_key"])
+            self.assertEqual(
+                [oct(p.stat().st_mode)[-3:] for p in (Path(folder), Path(folder, "secret_key"))], ["700", "600"]
+            )
+
+    def test_root_creates_nothing_for_somebody_else(self):
+        with tempfile.TemporaryDirectory() as parent:
+            code = "print(len(s.SECRET_KEY))"
+            as_root = f"import os; os.geteuid = lambda: 0; {code}"
+            command = [sys.executable, "-c", as_root.replace(code, f"from netcreep import settings as s; {code}")]
+            env = os.environ | {"NETCREEP_DATA_DIR": str(Path(parent, "data")), "NETCREEP_SECRET_KEY": ""}
+            subprocess.run(command, env=env, cwd=settings.BASE_DIR, check=True, capture_output=True)  # noqa: S603
+            self.assertEqual(list(Path(parent).iterdir()), [])
+
+    def test_this_machine_is_always_an_allowed_host(self):
+        with tempfile.TemporaryDirectory() as folder:
+            hosts = self.run_settings(folder, "print(s.ALLOWED_HOSTS)", NETCREEP_ALLOWED_HOSTS="net.example.com")
+        self.assertIn("127.0.0.1", hosts)
+        self.assertIn("net.example.com", hosts)
 
 
 class FormatTest(SimpleTestCase):

@@ -4,12 +4,13 @@ services:
     build: .
     image: netcreep
     env_file: [{path: .env, required: false}]
+    environment: {NETCREEP_DATA_DIR: /data, NETCREEP_LISTEN: "0.0.0.0:8000"}
     ports: ["127.0.0.1:8000:8000"]
     volumes: ["data:/data"]
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen(u.Request('http://127.0.0.1:8000/login/', headers={'Host': 'localhost'}))"]
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/login/')"]
       interval: 10s
       start_period: 20s
     restart: unless-stopped
@@ -17,6 +18,7 @@ services:
   agent:
     image: netcreep
     env_file: [{path: .env, required: false}]
+    environment: {NETCREEP_DATA_DIR: /data}
     command: ["python", "manage.py", "agent"]
     user: root
     network_mode: host

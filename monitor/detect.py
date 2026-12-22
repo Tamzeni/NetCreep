@@ -102,12 +102,14 @@ def parse_block_value(text):
     """The normal form of an address, network or domain. Raises ValueError."""
     try:
         net = ipaddress.ip_network(text, strict=False)
-        return str(net.network_address) if net.num_addresses == 1 else str(net)
     except ValueError:
         name = clean_name(text.removeprefix("*.").removeprefix("||").removesuffix("^"))
         if "." not in name or name.replace(".", "").isdigit():
             raise ValueError(f"{text!r} is not an address, a network or a domain") from None
         return name
+    if net.is_loopback or net.network_address.is_unspecified:
+        raise ValueError(f"{text!r} would match this machine itself or everything")
+    return str(net.network_address) if net.num_addresses == 1 else str(net)
 
 
 class Blocklist:

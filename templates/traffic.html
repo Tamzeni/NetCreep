@@ -8,8 +8,8 @@
 </div>
 
 <dl class="tiles">
-  <div class="tile"><dt>Data</dt><dd>{{ current.bytes|amount }} <small>{% if change.bytes is None %}Nothing to compare with yet{% else %}{{ change.bytes|stringformat:"+d" }} % against the {{ range }} before{% endif %}</small></dd></div>
-  <div class="tile"><dt>Packets</dt><dd>{{ current.packets|short }} <small>{% if change.packets is None %}Nothing to compare with yet{% else %}{{ change.packets|stringformat:"+d" }} % against the {{ range }} before{% endif %}</small></dd></div>
+  <div class="tile"><dt>Data</dt><dd>{{ current.bytes|amount }} <small>{% if change.bytes is None %}No full {{ range }} before it to compare with{% else %}{{ change.bytes|stringformat:"+d" }} % against the {{ range }} before{% endif %}</small></dd></div>
+  <div class="tile"><dt>Packets</dt><dd>{{ current.packets|short }} <small>{% if change.packets is None %}No full {{ range }} before it to compare with{% else %}{{ change.packets|stringformat:"+d" }} % against the {{ range }} before{% endif %}</small></dd></div>
 </dl>
 
 <section class="panel">

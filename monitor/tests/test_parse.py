@@ -1,11 +1,13 @@
 import random
+import struct
+import time
 
 from django.test import SimpleTestCase
 from scapy.layers.dhcp import BOOTP, DHCP
 from scapy.layers.dns import DNS, DNSQR, DNSRR
 from scapy.layers.inet import ICMP, IP, TCP, UDP
 from scapy.layers.inet6 import IPv6, IPv6ExtHdrFragment, IPv6ExtHdrHopByHop
-from scapy.layers.l2 import Dot1Q
+from scapy.layers.l2 import CookedLinux, CookedLinuxV2, Dot1Q
 from scapy.packet import Raw
 
 from monitor.parse import clean_name, parse
@@ -56,6 +58,13 @@ class ParseTest(SimpleTestCase):
         ip = bytes(IP(src=LAPTOP_IP, dst=REMOTE) / UDP(sport=1, dport=2))
         self.assertEqual(parse(ip, 0, link="IP").destination_port, 2)
         self.assertEqual(parse(b"\x02\0\0\0" + ip, 0, link="Loopback").destination_port, 2)
+        mac = bytes.fromhex(LAPTOP.replace(":", ""))
+        for link, head in (
+            ("CookedLinux", CookedLinux(src=mac, lladdrlen=6, proto=0x800)),
+            ("CookedLinuxV2", CookedLinuxV2(src=mac, lladdrlen=6, proto=0x800)),
+        ):
+            r = parse(bytes(head) + ip, 0, link=link)
+            self.assertEqual((r.source, r.destination_port, r.source_mac), (LAPTOP_IP, 2, LAPTOP), link)
 
     def test_site_names(self):
         def site(raw):
@@ -70,6 +79,7 @@ class ParseTest(SimpleTestCase):
 
         self.assertIsNone(site(udp(DNS(qd=DNSQR(qname="b.d.0.ip6.arpa")))))
         self.assertIsNone(site(udp(DNS(qd=DNSQR(qname="localhost")))))
+        self.assertIsNone(site(udp(DNS(qr=1, qd=DNSQR(qname="mail.example.org")))), "an answer asks for nothing")
         self.assertIsNone(site(tcp(port=80, flags="PA", payload=request.replace(b"news.example.net", b"192.168.1.1"))))
         self.assertIsNone(site(tcp(port=80, flags="PA", payload=request.replace(b"news", b"<script>"))))
 
@@ -77,6 +87,9 @@ class ParseTest(SimpleTestCase):
         request = BOOTP(chaddr=b"\x02\0\0\0\0\x01") / DHCP(options=[("message-type", 3), ("hostname", b"Phone"), "end"])
         r = parse(udp(request, source="0.0.0.0", destination="255.255.255.255", sport=68, dport=67), 0)
         self.assertEqual(r.hostname, "phone")
+        request.chaddr = b"\x02\0\0\0\0\x09"
+        relayed = parse(udp(request, source="0.0.0.0", destination="255.255.255.255", sport=68, dport=67), 0)
+        self.assertEqual(relayed.hostname, "", "a relay is not the one with the name")
 
         def announce(address):
             answer = DNS(qr=1, qd=[], an=[DNSRR(rrname="printer.local", type="A", rdata=address)])
@@ -84,6 +97,27 @@ class ParseTest(SimpleTestCase):
 
         self.assertEqual(announce(LAPTOP_IP), "printer")
         self.assertEqual(announce(ROUTER_IP), "", "one device may not name another")
+
+        # What Apple devices send: several records, the names shortened to pointers, the address not first.
+        answer = DNS(
+            qr=1,
+            qd=[DNSQR(qname="_airplay._tcp.local", qtype="PTR")],
+            an=[DNSRR(rrname="_airplay._tcp.local", type="PTR", rdata="tv._airplay._tcp.local")],
+            ar=[
+                DNSRR(rrname="tv.local", type="AAAA", rdata="fe80::9"),
+                DNSRR(rrname="tv.local", type="A", rdata=LAPTOP_IP),
+            ],
+        ).compress()
+        self.assertEqual(parse(udp(answer, destination="224.0.0.251", sport=5353, dport=5353), 0).hostname, "tv")
+
+    def test_crafted_names_cost_nothing(self):
+        """Pointers to themselves, thousands of promised records: none may hold up the capture."""
+        head = struct.pack(">6H", 0, 0x8400, 0, 65535, 65535, 65535)
+        for body in (b"\xc0\x0c" * 700, b"\0" * 1400, b"\x01a" * 700, b"\x3f" + b"a" * 1399):
+            started = time.perf_counter()
+            for _ in range(200):
+                parse(udp_bytes := udp(Raw(head + body), sport=5353, dport=5353), 0)
+            self.assertLess(time.perf_counter() - started, 2, udp_bytes[42:60])
 
     def test_clean_name(self):
         self.assertEqual(clean_name(b"Printer."), "printer")

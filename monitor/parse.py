@@ -1,18 +1,16 @@
 """Turns raw frames into records.
 
-Headers are read by hand because Scapy's full dissection manages only a few thousand packets a second.
-Everything here comes from strangers: a frame that lies about its lengths must end as None, never as an
-exception that stops the agent.
+Frames are read by hand because Scapy's dissection manages a few thousand packets a second, and one crafted
+packet can hold it up for 50 milliseconds. Everything here comes from strangers: a frame that lies about its
+lengths must end as None, never as an exception that stops the agent, and no loop may run longer than the
+frame is.
 """
 
 import re
 import struct
 from contextlib import suppress
 from dataclasses import dataclass
-from ipaddress import IPv4Address, IPv6Address
-
-from scapy.layers.dhcp import BOOTP, DHCP
-from scapy.layers.dns import DNS
+from ipaddress import IPv4Address, IPv6Address, ip_address
 
 HTTP_METHODS = (b"GET ", b"POST ", b"HEAD ", b"PUT ", b"DELETE ", b"OPTIONS ", b"PATCH ")
 NAME = re.compile(r"[a-z0-9_-]{1,63}(\.[a-z0-9_-]{1,63})*")
@@ -46,16 +44,27 @@ def _u16(data, at):
     return struct.unpack_from(">H", data, at)[0]
 
 
+def _mac(data):
+    """Empty for a group address or the zeros of a loopback: those are nobody's."""
+    return data.hex(":") if any(data) and not data[0] & 1 else ""
+
+
 def _parse(raw, when, size, link):
     source_mac = destination_mac = ""
     if link == "Ether":
-        destination_mac, source_mac = raw[0:6].hex(":"), raw[6:12].hex(":")
+        destination_mac, source_mac = _mac(raw[0:6]), _mac(raw[6:12])
         kind, at = _u16(raw, 12), 14
-        while kind in (0x8100, 0x88A8):  # VLAN tags
-            kind, at = _u16(raw, at + 2), at + 4
+    elif link == "CookedLinux":  # tcpdump -i any
+        source_mac = _mac(raw[6:12]) if raw[5] == 6 else ""
+        kind, at = _u16(raw, 14), 16
+    elif link == "CookedLinuxV2":
+        source_mac = _mac(raw[12:18]) if raw[11] == 6 else ""
+        kind, at = _u16(raw, 0), 20
     else:  # loopback has 4 bytes in front, tunnels have none
         at = 4 if link == "Loopback" else 0
         kind = {4: 0x0800, 6: 0x86DD}.get(raw[at] >> 4)
+    while kind in (0x8100, 0x88A8):  # VLAN tags
+        kind, at = _u16(raw, at + 2), at + 4
 
     record = Record(when, "OTHER", "", "", size, source_mac, destination_mac)
     if kind == 0x0806:
@@ -113,9 +122,9 @@ def _ports(record, data, protocol):
         return
     payload = data[8:]
     if record.destination_port == 53:
-        record.site = _site("DNS", _question(payload))
+        record.site = _site("DNS", b"" if payload[2] & 0x80 else _name(payload, 12))
     elif record.destination_port == 67:
-        record.hostname = _dhcp_name(payload)
+        record.hostname = _dhcp_name(payload, record.source_mac)
     elif record.source_port == 5353:
         record.hostname = _mdns_name(payload, record.source)
 
@@ -135,16 +144,26 @@ def _site(where, name):
     return where, name
 
 
-def _question(data):
-    if data[2] & 0x80:  # an answer, not a question
-        return b""
-    labels, at = [], 12
+def _name(data, at):
+    """The DNS name at this place, following a few of its pointers."""
+    labels, jumps = [], 0
     while length := data[at]:
-        if length > 63:
+        if length >= 0xC0 and jumps < 5:
+            at, jumps = _u16(data, at) & 0x3FFF, jumps + 1
+        elif length > 63 or len(labels) == 40:
             return b""
-        labels.append(data[at + 1 : at + 1 + length])
-        at += 1 + length
+        else:
+            labels.append(data[at + 1 : at + 1 + length])
+            at += 1 + length
     return b".".join(labels)
+
+
+def _after_name(data, at):
+    while length := data[at]:
+        if length >= 0xC0:
+            return at + 2
+        at += 1 + length
+    return at + 1
 
 
 def _server_name(data):
@@ -164,28 +183,34 @@ def _server_name(data):
     return b""
 
 
-def _scapy(read):
-    """Scapy raises all sorts of things on broken input."""
-    try:
-        return clean_name(read())
-    except Exception:
+def _dhcp_name(data, sender):
+    """The name in a DHCP request, when the device asks for itself and not through a relay."""
+    if data[28:34].hex(":") != sender or data[236:240] != b"\x63\x82\x53\x63":
         return ""
+    at = 240
+    while data[at] != 255:
+        if data[at] == 0:  # padding
+            at += 1
+            continue
+        length = data[at + 1]
+        if data[at] == 12:
+            return clean_name(data[at + 2 : at + 2 + length])
+        at += 2 + length
+    return ""
 
 
-def _dhcp_name(payload):
-    def read():
-        options = BOOTP(payload)[DHCP].options
-        return next((o[1] for o in options if o[0] == "hostname"), "")
-
-    return _scapy(read)
-
-
-def _mdns_name(payload, sender):
-    def read():
-        dns = DNS(payload)
-        for answer in list(dns.an or []) + list(dns.ar or []):
-            if answer.type in (1, 28) and str(answer.rdata) == sender:
-                return answer.rrname.decode().removesuffix(".").removesuffix(".local")
-        return ""
-
-    return _scapy(read)
+def _mdns_name(data, sender):
+    """The name in an announcement, when the address it announces is the sender's own."""
+    counts = struct.unpack_from(">4H", data, 4)
+    address, at = ip_address(sender).packed, 12
+    for number in range(min(sum(counts), 40)):
+        start, at = at, _after_name(data, at)
+        if number < counts[0]:  # a question
+            at += 4
+            continue
+        kind, length = _u16(data, at), _u16(data, at + 8)
+        at += 10
+        if kind in (1, 28) and data[at : at + length] == address:
+            return clean_name(_name(data, start)).removesuffix(".local")
+        at += length
+    return ""

@@ -16,6 +16,7 @@ A rewrite. Nothing of the 0.1.0 database can be carried over.
 - Long ranges on every chart: an hour, a day, a week, a month.
 - Interfaces, capture filter, pause and history length on the Settings page.
 - Import of `.pcap` and `.pcapng` files, a demo mode, and Docker.
+- Limits on what made-up addresses and names can add, with one alert that sums up the rest.
 - Light and dark themes and a phone layout.
 
 ### Changed

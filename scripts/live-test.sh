@@ -7,6 +7,7 @@ python=${1:-.venv/bin/python}
 NETCREEP_DATA_DIR=$(mktemp -d)/data; export NETCREEP_DATA_DIR
 log=$NETCREEP_DATA_DIR/agent.log
 
+agent() { sudo env NETCREEP_DATA_DIR="$NETCREEP_DATA_DIR" "$python" manage.py agent; }
 ask() { "$python" manage.py shell -v 0 -c "from monitor.models import *; $1"; }
 until_true() { # what, expression
   for _ in $(seq 30); do
@@ -20,8 +21,8 @@ stop() { sudo pkill -TERM -f "manage.py agent" || true; kill "$web" 2>/dev/null 
 trap stop EXIT
 
 "$python" manage.py migrate -v 0
-"$python" -m waitress --listen=127.0.0.1:8123 netcreep.wsgi:application & web=$!
-sudo -E "$python" manage.py agent > "$log" 2>&1 &
+NETCREEP_LISTEN=127.0.0.1:8123 "$python" manage.py web & web=$!
+agent > "$log" 2>&1 &
 
 until_true "packets are stored" "Packet.objects.exists()"
 until_true "a site name is read off the wire" "Site.objects.filter(name='example.com').exists()"
@@ -39,7 +40,7 @@ until_true "capture pauses" "(s := AgentStatus.load()).running and not s.capturi
 ask "Config.objects.update(paused=False)"
 until_true "capture resumes" "AgentStatus.load().capturing"
 
-if sudo -E "$python" manage.py agent >/dev/null 2>&1; then echo "FAIL  a second agent started"; exit 1; fi
+if agent >/dev/null 2>&1; then echo "FAIL  a second agent started"; exit 1; fi
 echo "ok    a second agent refuses to start"
 [ -z "$(sudo find "$NETCREEP_DATA_DIR" -user root ! -name agent.log)" ] || { echo "FAIL  root owns:"; sudo ls -la "$NETCREEP_DATA_DIR"; exit 1; }
 echo "ok    nothing is left owned by root"

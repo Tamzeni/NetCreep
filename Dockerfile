@@ -9,4 +9,4 @@ RUN useradd --no-create-home netcreep && install -d -m 700 -o netcreep -g netcre
 VOLUME /data
 USER netcreep
 EXPOSE 8000
-CMD ["sh", "-c", "python manage.py migrate --noinput && exec waitress-serve --listen=0.0.0.0:8000 netcreep.wsgi:application"]
+CMD ["sh", "-c", "python manage.py migrate --noinput && exec python manage.py web"]

@@ -4,10 +4,10 @@
 {% block content %}
 <h1>Devices</h1>
 <section class="panel">
-  {% if devices %}
+  {% if page.object_list %}
   <div class="scroll"><table>
     <thead><tr><th>Device</th><th>Status</th><th>Address</th><th>Maker</th><th class="num">Received</th><th class="num">Sent</th><th>First seen</th></tr></thead>
-    <tbody>{% for device in devices %}
+    <tbody>{% for device in page %}
       <tr>
         <td class="break"><a href="{% url 'device' device.pk %}">{{ device }}</a>{% if not device.known %} <span class="tag">New</span>{% endif %}</td>
         <td><span class="dot {% if device.online %}on{% endif %}">{% if device.online %}Online{% else %}{{ device.last_seen|when }}{% endif %}</span></td>
@@ -19,6 +19,7 @@
       </tr>
     {% endfor %}</tbody>
   </table></div>
+  {% include "parts/pages.html" %}
   {% else %}<p class="empty">No devices yet. They appear as soon as the agent hears them.</p>{% endif %}
 </section>
 <p class="small muted">A switch or Wi-Fi access point only shows this machine its own traffic and what is sent to everybody. To see all of it, run NetCreep on the router or on a mirror port.</p>

@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import tempfile
 from pathlib import Path
 
 from django.core.exceptions import ImproperlyConfigured
@@ -25,18 +26,16 @@ def env_list(name, default=""):
     return [item.strip() for item in env(name, default).split(",") if item.strip()]
 
 
-def hand_over(path):
-    """The agent runs as root and the web interface does not: give what root creates to the folder's owner."""
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        owner = path.parent.stat()
-        os.chown(path, owner.st_uid, owner.st_gid)
+def may_create(path):
+    """The agent runs as root. It creates nothing in a folder of somebody else, who could not open it afterwards."""
+    folder = next(parent for parent in path.parents if parent.exists())
+    return os.geteuid() != 0 or folder.stat().st_uid == 0
 
 
 # The database holds who visited what on the network, so only its owner may open the folder.
 DATA_DIR = Path(env("DATA_DIR", str(BASE_DIR / "data")))
-if not DATA_DIR.exists():
+if may_create(DATA_DIR):
     DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    hand_over(DATA_DIR)
 
 
 def secret_key():
@@ -44,20 +43,21 @@ def secret_key():
         return key
     path = DATA_DIR / "secret_key"
     if not path.exists():
+        if not may_create(path):
+            return get_random_secret_key()  # the agent signs nothing
         # Written aside and then linked, so two processes starting together agree on one key.
-        draft = DATA_DIR / f"secret_key.{os.getpid()}"
-        draft.touch(mode=0o600)
-        draft.write_text(get_random_secret_key())
-        hand_over(draft)
-        with contextlib.suppress(FileExistsError):
-            os.link(draft, path)
-        draft.unlink()
+        with tempfile.NamedTemporaryFile("w", dir=DATA_DIR) as draft, contextlib.suppress(FileExistsError):
+            draft.write(get_random_secret_key())
+            draft.flush()
+            os.link(draft.name, path)
     return path.read_text()
 
 
 SECRET_KEY = secret_key()
 DEBUG = env_bool("DEBUG")
-ALLOWED_HOSTS = env_list("ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]")
+LISTEN = env("LISTEN", "127.0.0.1:8000")
+TRUSTED_PROXY = env("TRUSTED_PROXY")
+ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]", *env_list("ALLOWED_HOSTS")]
 CSRF_TRUSTED_ORIGINS = env_list("TRUSTED_ORIGINS")
 
 INSTALLED_APPS = [
@@ -140,7 +140,15 @@ SECURE_CSP = {
 }
 if env_bool("HTTPS"):
     SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = True
-    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+DATA_UPLOAD_MAX_MEMORY_SIZE = 10_000_000  # a long blocklist
+
+# Counts failed sign-ins. Failing often enough to push a count out takes longer than the count lasts.
+CACHES = {
+    "default": {
+        "BACKEND": "django.core.cache.backends.locmem.LocMemCache",
+        "OPTIONS": {"MAX_ENTRIES": 100_000},
+    }
+}
 
 # Alert notifications
 NOTIFY_MIN = env("NOTIFY_MIN", "medium").lower()

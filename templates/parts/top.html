@@ -6,7 +6,7 @@
     <thead><tr><th>{% if kind == "port" %}Port{% else %}Address{% endif %}</th><th class="num">Packets</th><th class="num">Data</th><th><span class="muted">Against the biggest</span></th></tr></thead>
     <tbody>{% for row in rows %}
       <tr>
-        <td class="break">{% if kind == "port" %}<a href="{% url 'packets' %}?port={{ row.destination_port }}&amp;protocol={{ row.protocol }}">{{ row.destination_port }}</a> <span class="muted">{{ row.destination_port|service|default:row.protocol }}</span>
+        <td class="break">{% if kind == "port" %}<a href="{% url 'packets' %}?port={{ row.port }}&amp;protocol={{ row.protocol }}">{{ row.port }}</a> <span class="muted">{{ row.protocol }} {{ row.port|service }}</span>
           {% elif kind == "source" %}<a href="{% url 'packets' %}?address={{ row.source|urlencode }}">{% endpoint row.source None names %}</a>
           {% else %}<a href="{% url 'packets' %}?address={{ row.destination|urlencode }}">{% endpoint row.destination None names %}</a>{% endif %}</td>
         <td class="num">{{ row.packets|short }}</td>

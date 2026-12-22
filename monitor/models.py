@@ -103,12 +103,11 @@ class Rule(models.Model):
         DOWNLOAD = "download", "Download (Mbit/s)"
         UPLOAD = "upload", "Upload (Mbit/s)"
 
-    metric = models.CharField(max_length=10, choices=Metric)
+    metric = models.CharField(max_length=10, choices=Metric, default=Metric.CPU)
     threshold = models.FloatField(validators=[MinValueValidator(0)])
     minutes = models.PositiveSmallIntegerField(
         default=5,
         validators=[MinValueValidator(1), MaxValueValidator(60)],
-        help_text="How long it must last before you are told",
     )
     severity = models.CharField(max_length=8, choices=Severity, default=Severity.MEDIUM)
 
@@ -139,6 +138,7 @@ class Alert(models.Model):
         BLOCKED = "blocked", "Blocklist"
         SPIKE = "spike", "Traffic spike"
         RULE = "rule", "Threshold"
+        FLOOD = "flood", "Flood"
 
     key = models.CharField(max_length=400, db_index=True)  # the same problem has the same key
     kind = models.CharField(max_length=8, choices=Kind)
@@ -174,7 +174,7 @@ class Config(Singleton):
     bpf = models.CharField("Capture filter", max_length=200, blank=True)
     record_sites = models.BooleanField(default=True)
     max_packets = models.PositiveIntegerField(
-        default=100_000, validators=[MinValueValidator(1_000), MaxValueValidator(2_000_000)]
+        default=100_000, validators=[MinValueValidator(1_000), MaxValueValidator(1_000_000)]
     )
     keep_days = models.PositiveSmallIntegerField(default=30, validators=[MinValueValidator(1), MaxValueValidator(365)])
 
@@ -183,7 +183,6 @@ class AgentStatus(Singleton):
     """What the agent reports back."""
 
     heartbeat = models.FloatField(default=0)
-    pid = models.PositiveIntegerField(default=0)
     capturing = models.JSONField(default=list)
     available = models.JSONField(default=list)
     error = models.TextField(blank=True)

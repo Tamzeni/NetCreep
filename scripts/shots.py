@@ -32,14 +32,14 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         os.environ |= {
             "NETCREEP_DATA_DIR": folder,
+            "NETCREEP_LISTEN": "127.0.0.1:8124",
             "DJANGO_SUPERUSER_USERNAME": "owner",
             "DJANGO_SUPERUSER_PASSWORD": PASSWORD,
         }
         manage("migrate")
         manage("demo")
         manage("createsuperuser", "--noinput", "--email=")
-        command = [sys.executable, "-m", "waitress", "--listen=127.0.0.1:8124", "netcreep.wsgi:application"]
-        server = subprocess.Popen(command, cwd=ROOT)  # noqa: S603
+        server = subprocess.Popen([sys.executable, "manage.py", "web"], cwd=ROOT)  # noqa: S603
         try:
             for _ in range(50):
                 try:

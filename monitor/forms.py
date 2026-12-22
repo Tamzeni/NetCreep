@@ -1,4 +1,5 @@
 import re
+from ipaddress import ip_address
 
 from django import forms
 from django.core.exceptions import ValidationError
@@ -8,6 +9,14 @@ from .detect import parse_block_value
 from .models import AgentStatus, Alert, Config, Device, Rule
 
 PROTOCOLS = ("TCP", "UDP", "ICMP", "ARP", "OTHER")
+
+
+def complete_address(text):
+    """The address in its normal spelling, or nothing when this is not a whole address."""
+    try:
+        return str(ip_address(text))
+    except ValueError:
+        return ""
 
 
 class PacketFilter(forms.Form):
@@ -29,7 +38,9 @@ class PacketFilter(forms.Form):
         """Narrows the packets down. An invalid field is reported by the form and left out here."""
         data = self.cleaned_data if self.is_bound and self.is_valid() else getattr(self, "cleaned_data", {})
         if address := data.get("address"):
-            packets = packets.filter(Q(source__startswith=address) | Q(destination__startswith=address))
+            how = "" if (whole := complete_address(address)) else "__startswith"
+            sides = Q((f"source{how}", whole or address)) | Q((f"destination{how}", whole or address))
+            packets = packets.filter(sides)
         if (port := data.get("port")) is not None:
             packets = packets.filter(Q(source_port=port) | Q(destination_port=port))
         if protocol := data.get("protocol"):
@@ -95,17 +106,20 @@ class BlockForm(forms.Form):
     entries = forms.CharField(
         label="Add addresses, networks or domains",
         widget=forms.Textarea(attrs={"rows": 4, "placeholder": "203.0.113.7\n198.51.100.0/24\nads.example.com"}),
-        help_text="One per line. Lists in hosts file format work too. A domain covers its subdomains.",
+        help_text="One per line, up to 10 MB at a time. Lists in hosts file format work too. "
+        "A domain covers its subdomains.",
     )
 
     def clean_entries(self):
         values, wrong = set(), []
         for number, line in enumerate(self.cleaned_data["entries"].splitlines(), 1):
-            words = line.partition("#")[0].split()
-            if not words:
-                continue
+            words = re.split("[#!]", line)[0].split()  # hosts files comment with one, ad lists with the other
+            if len(words) > 1 and complete_address(words[0]):  # an address and its names, some of them local
+                words = [w for w in words[1:] if "." in w and w != "localhost.localdomain" and not complete_address(w)]
+            elif words:
+                words = [" ".join(words)]
             try:
-                values.add(parse_block_value(words[-1]))
+                values.update(map(parse_block_value, words))
             except ValueError as error:
                 wrong.append(f"Line {number}: {error}")
         if wrong:

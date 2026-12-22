@@ -1,11 +1,8 @@
-from pathlib import Path
-
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
-from django.db import connection
 
 from monitor.agent import Agent
-from monitor.models import Device
+
+from ._ready import check_database
 
 
 class Command(BaseCommand):
@@ -15,15 +12,17 @@ class Command(BaseCommand):
         parser.add_argument("--read", metavar="FILE", help="import a .pcap or .pcapng file and exit")
 
     def handle(self, *args, read=None, **options):
-        # Checked first: a database that root creates here would lock the web interface out.
-        database = settings.DATABASES["default"]["NAME"]
-        if not Path(database).exists() or Device._meta.db_table not in connection.introspection.table_names():
-            raise CommandError("There is no database yet. Run `manage.py migrate` first, without sudo.")
+        check_database()
         if not read:
             Agent().run()
             return
         try:
-            count = Agent().read(read)
+            understood, total = Agent().read(read)
         except Exception as error:
             raise CommandError(f"Could not read {read}: {error}") from error
-        self.stdout.write(f"Imported {count} packets from {read}")
+        if total and not understood:
+            raise CommandError(
+                f"None of the {total} packets in {read} could be read. NetCreep knows Ethernet, Linux cooked "
+                "(tcpdump -i any), loopback and plain IP captures."
+            )
+        self.stdout.write(f"Imported {understood} of {total} packets from {read}")
