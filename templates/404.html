@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Not found{% endblock %}
+{% block body %}
+<div class="door"><main class="panel">
+  <h1>There is nothing here</h1>
+  <p>The page may have moved, or what it showed was deleted.</p>
+  <p><a href="{% url 'dashboard' %}">Back to the dashboard</a></p>
+</main></div>
+{% endblock %}

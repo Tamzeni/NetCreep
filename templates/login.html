@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% load static %}
+{% block title %}Sign in{% endblock %}
+{% block body %}
+<div class="door">
+  <main class="panel">
+    <h1 class="brand"><img src="{% static 'favicon.svg' %}" alt="">NetCreep</h1>
+    <form method="post" class="fields">
+      {% csrf_token %}
+      <input type="hidden" name="next" value="{{ next }}">
+      {% if form.errors %}<p class="notice error" role="alert">That user name and password do not match. After 5 failed attempts, sign-in is blocked for 15 minutes.</p>{% endif %}
+      <div><label for="id_username">User name</label>{{ form.username }}</div>
+      <div><label for="id_password">Password</label>{{ form.password }}</div>
+      <button class="primary">Sign in</button>
+    </form>
+    <p class="small muted">No account yet? Create the first one with <code>manage.py createsuperuser</code>.</p>
+  </main>
+</div>
+{% endblock %}

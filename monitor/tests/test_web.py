@@ -1,0 +1,280 @@
+import csv
+import json
+import re
+from io import StringIO
+from unittest import mock
+
+from django.contrib.auth.models import User
+from django.core.cache import cache
+from django.core.management import CommandError, call_command
+from django.test import SimpleTestCase, TestCase, override_settings
+from django.urls import reverse
+
+from monitor.models import AgentStatus, Alert, BlockEntry, Config, Device, Packet, Rule, Site
+from monitor.templatetags.netcreep import amount, short
+from monitor.urls import urlpatterns
+
+PAGES = ["dashboard", "devices", "traffic", "sites", "packets", "alerts", "system", "settings", "live", "charts"]
+CHANGES = {
+    "forget_device": Device, "alert_action": Alert, "delete_rule": Rule, "delete_block": BlockEntry,
+    "resolve_all": None, "pause": None, "test_notification": None,
+}  # fmt: skip
+
+
+class Web(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.staff = User.objects.create_user("owner", password="correct horse", is_staff=True)
+        cls.guest = User.objects.create_user("guest", password="correct horse")
+
+    def setUp(self):
+        cache.clear()
+        self.client.force_login(self.staff)
+
+    def text(self, name, *args, query="", status=200):
+        response = self.client.get(reverse(name, args=args) + query)
+        self.assertEqual(response.status_code, status)
+        return response.content.decode()
+
+
+class EmptyTest(Web):
+    def test_every_page_works_before_anything_is_captured(self):
+        for name in PAGES:
+            self.text(name)
+        self.assertIn("agent is not running", self.text("dashboard"))
+        self.assertEqual(self.client.get(reverse("export_packets", args=["json"])).getvalue(), b"[]\n")
+
+    def test_missing_things(self):
+        self.assertIn("nothing here", self.text("device", 99, status=404))
+        self.text("export_packets", "xml", status=404)
+
+
+class DemoTest(Web):
+    @classmethod
+    def setUpTestData(cls):
+        super().setUpTestData()
+        call_command("demo", stdout=StringIO())
+
+    def test_every_page(self):
+        for name in PAGES:
+            text = self.text(name)
+            self.assertNotIn("{{", text)
+            self.assertNotIn("{%", text)
+        for pk in Device.objects.values_list("pk", flat=True):
+            self.text("device", pk)
+
+    def test_pages_obey_the_content_security_policy(self):
+        """Inline scripts, styles and handlers would be silently dropped by the browser."""
+        for name in PAGES[:-2]:
+            response = self.client.get(reverse(name))
+            self.assertIn("default-src 'self'", response["Content-Security-Policy"])
+            text = response.content.decode()
+            self.assertNotRegex(text, r"<style|\sstyle=|\son[a-z]+=|<script>|javascript:")
+            self.assertNotRegex(text, r'(src|href)="(https?:)?//')
+
+    def test_static_files_exist(self):
+        for path in set(re.findall(r'(?:src|href)="(/static/[^"]+)"', self.text("dashboard"))):
+            self.assertEqual(self.client.get(path).status_code, 200, path)
+
+    def test_demo_refuses_a_database_in_use(self):
+        with self.assertRaises(CommandError):
+            call_command("demo")
+
+    def test_charts_line_up(self):
+        for query, keys in (("?range={}", ["cpu", "download", "tcp", "other"]), ("?range={}&device=2", ["down", "up"])):
+            for name in ("1h", "24h", "7d", "30d", "nonsense"):
+                data = json.loads(self.text("charts", query=query.format(name)))
+                for key in keys:
+                    self.assertEqual(len(data[key]), len(data["times"]), (name, key))
+        day = json.loads(self.text("charts", query="?range=24h"))
+        self.assertTrue(all(value for value in day["cpu"] + day["tcp"]), "a full day of demo data has no gaps")
+        # Every slot holds minutes of the same kind, so the unfinished newest one must not dip.
+        self.assertGreater(day["memory"][-1], 50)
+
+    def test_live(self):
+        data = json.loads(self.text("live"))
+        self.assertTrue(data["running"])
+        self.assertEqual((len(data["packets"]), data["open_alerts"]), (12, 2))
+
+    def test_packet_filter_and_paging(self):
+        total = Packet.objects.filter(destination_port=53).count() + Packet.objects.filter(source_port=53).count()
+        self.assertIn(f"{total} packets", self.text("packets", query="?port=53"))
+        self.assertIn("No packets match", self.text("packets", query="?address=10.9.9.9"))
+        self.assertIn("Page 2 of", self.text("packets", query="?page=2"))
+        self.assertIn("port=443&amp;page=2", self.text("packets", query="?port=443"), "paging keeps the filter")
+        for bad in ("?port=x", "?address=';--", "?protocol=zz", "?page=zz"):
+            self.text("packets", query=bad)
+
+    def test_exports_follow_the_filter(self):
+        count = Packet.objects.filter(protocol="ICMP").count()
+        url = "?protocol=ICMP"
+        rows = list(
+            csv.DictReader(StringIO(self.client.get(reverse("export_packets", args=["csv"]) + url).getvalue().decode()))
+        )
+        self.assertEqual((len(rows), rows[0]["protocol"]), (count, "ICMP"))
+        rows = json.loads(self.client.get(reverse("export_packets", args=["json"]) + url).getvalue())
+        self.assertEqual((len(rows), rows[0]["protocol"]), (count, "ICMP"))
+        self.text("export_packets", "csv", query="?port=x", status=404)
+
+    def test_site_search(self):
+        text = self.text("sites", query="?q=TRACKER")
+        self.assertIn("tracker.example.net", text)
+        self.assertNotIn("mail.example.org", text)
+        self.assertIn("&lt;b&gt;", self.text("sites", query="?q=<b>"))
+
+    def test_guests_look_but_do_not_change(self):
+        self.client.force_login(self.guest)
+        for name in PAGES:
+            self.text(name)
+        for name, model in CHANGES.items():
+            args = [model.objects.first().pk] if model else []
+            response = self.client.post(reverse(name, args=args))
+            self.assertContains(response, "look but not change", status_code=403)
+        for url in (reverse("settings"), reverse("device", args=[1])):
+            self.assertEqual(self.client.post(url, {"form": "block", "entries": "203.0.113.7"}).status_code, 403)
+        self.assertNotIn("Forget this device", self.text("device", Device.objects.first().pk))
+
+    def test_changes_need_a_post(self):
+        for name, model in CHANGES.items():
+            self.text(name, *([model.objects.first().pk] if model else []), status=405)
+
+    def test_alert_life(self):
+        alert = Alert.objects.filter(status="open").first()
+        self.client.post(reverse("alert_action", args=[alert.pk]), {"status": "seen", "notes": "Mine"})
+        alert.refresh_from_db()
+        self.assertEqual((alert.status, alert.notes, alert.handled_by), ("seen", "Mine", "owner"))
+        self.client.post(reverse("alert_action", args=[alert.pk]), {"status": "nonsense"})
+        alert.refresh_from_db()
+        self.assertEqual(alert.status, "seen")
+        self.client.post(reverse("resolve_all"))
+        self.assertFalse(Alert.objects.filter(status="open").exists())
+        self.assertIn("Nothing needs your attention", self.text("alerts"))
+
+    def test_device_name_and_forget(self):
+        device = Device.objects.get(ip="192.168.1.77")
+        before = device.bytes_in
+        url = reverse("device", args=[device.pk])
+        self.client.post(url, {"name": "<b>Camera</b>", "known": "on", "bytes_in": 1})
+        device.refresh_from_db()
+        self.assertEqual((str(device), device.known, device.bytes_in), ("<b>Camera</b>", True, before))
+        self.assertNotIn("<b>Camera", self.text("devices"))
+        self.client.post(reverse("forget_device", args=[device.pk]))
+        self.assertFalse(Device.objects.filter(pk=device.pk).exists() or Site.objects.filter(device=device.pk).exists())
+
+
+class SettingsTest(Web):
+    def save(self, **data):
+        return self.client.post(reverse("settings"), data)
+
+    def test_config(self):
+        AgentStatus.objects.create(pk=1, available=["eth0"])
+        good = {"form": "config", "interfaces": ["eth0"], "bpf": "not port 22", "max_packets": 5000, "keep_days": 7}
+        self.assertRedirects(self.save(**good), reverse("settings"))
+        config = Config.load()
+        self.assertEqual(
+            (config.interfaces, config.bpf, config.record_sites, config.keep_days), (["eth0"], "not port 22", False, 7)
+        )
+        for bad in (
+            {"interfaces": ["nope"]},
+            {"bpf": "ip; rm -rf /"},
+            {"bpf": "$(id)"},
+            {"max_packets": 1},
+            {"keep_days": 0},
+        ):
+            self.assertEqual(self.save(**good | bad).status_code, 200, bad)
+        self.assertEqual(Config.load().keep_days, 7)
+
+    def test_pause(self):
+        self.client.post(reverse("pause"), {"paused": "1"})
+        self.assertTrue(Config.load().paused)
+        self.assertIn("Resume capture", self.text("settings"))
+        self.client.post(reverse("pause"), {"paused": "0"})
+        self.assertFalse(Config.load().paused)
+
+    def test_rules(self):
+        count = Rule.objects.count()
+        self.save(form="rule", metric="upload", threshold="50", minutes="5", severity="high")
+        rule = Rule.objects.get(metric="upload")
+        self.assertIn("Upload at 50 Mbit/s or more for 5 min", self.text("settings"))
+        self.assertEqual(
+            self.save(form="rule", metric="upload", threshold="-1", minutes="0", severity="x").status_code, 200
+        )
+        self.client.post(reverse("delete_rule", args=[rule.pk]))
+        self.assertEqual(Rule.objects.count(), count)
+
+    def test_blocklist(self):
+        hosts = "# ads\n0.0.0.0 ads.example.com\n203.0.113.9/24\n\nads.example.com # again"
+        self.save(form="block", entries=hosts)
+        self.assertEqual(set(BlockEntry.objects.values_list("value", flat=True)), {"ads.example.com", "203.0.113.0/24"})
+        response = self.save(form="block", entries="fine.example.com\nnot a domain!")
+        self.assertContains(response, "Line 2")
+        self.assertEqual(BlockEntry.objects.count(), 2)
+        self.client.post(reverse("delete_block", args=[BlockEntry.objects.first().pk]))
+        self.assertEqual(BlockEntry.objects.count(), 1)
+
+    def test_nonsense(self):
+        self.assertEqual(self.save(form="other").status_code, 404)
+
+    @override_settings(WEBHOOK_URL="https://hooks.example.com/secret-part")
+    def test_notification_test_never_shows_the_address(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("no route")), self.assertLogs("monitor", "ERROR"):
+            response = self.client.post(reverse("test_notification"), follow=True)
+        self.assertContains(response, "Webhook: no route")
+        self.assertNotContains(response, "secret-part")
+
+
+class AccountTest(Web):
+    def setUp(self):
+        super().setUp()
+        self.client.logout()
+
+    def sign_in(self, password, name="owner"):
+        return self.client.post(reverse("login"), {"username": name, "password": password})
+
+    def test_everything_needs_an_account(self):
+        for pattern in urlpatterns:
+            args = {"int": [1], "str": ["csv"]}.get((re.findall(r"<(\w+):", str(pattern.pattern)) or [""])[0], [])
+            for method in (self.client.get, self.client.post):
+                response = method(reverse(pattern.name, args=args))
+                self.assertEqual(response.status_code, 302, pattern.name)
+                self.assertTrue(response["Location"].startswith("/login/"), pattern.name)
+
+    def test_sign_in_and_out(self):
+        self.assertContains(self.sign_in("wrong"), "do not match")
+        self.assertRedirects(self.sign_in("correct horse"), "/")
+        self.assertRedirects(self.client.post(reverse("logout")), "/login/")
+
+    def test_five_failures_lock_the_door(self):
+        for _ in range(5):
+            self.sign_in("wrong")
+        self.assertEqual(self.sign_in("correct horse").status_code, 200)
+        self.assertEqual(self.sign_in("correct horse", "OWNER").status_code, 200)
+        self.assertEqual(self.sign_in("correct horse", "guest").status_code, 302, "others are not locked out")
+
+    def test_open_redirect(self):
+        response = self.client.post(
+            reverse("login") + "?next=//evil.example.com", {"username": "owner", "password": "correct horse"}
+        )
+        self.assertEqual(response["Location"], "/")
+
+    def test_only_superusers_manage_accounts(self):
+        self.client.force_login(self.guest)
+        self.assertEqual(self.client.get("/admin/auth/user/").status_code, 302)
+        self.client.force_login(User.objects.create_superuser("root", password="correct horse"))
+        self.assertEqual(self.client.get("/admin/auth/user/").status_code, 200)
+        self.assertContains(self.client.get("/"), ">Users<")
+
+    def test_password_change(self):
+        self.client.force_login(self.guest)
+        new = "a much longer one"
+        self.client.post(
+            reverse("password"), {"old_password": "correct horse", "new_password1": new, "new_password2": new}
+        )
+        self.guest.refresh_from_db()
+        self.assertTrue(self.guest.check_password(new))
+
+
+class FormatTest(SimpleTestCase):
+    def test_units(self):
+        self.assertEqual([amount(n) for n in (0, 999, 1234, 1234567)], ["0 B", "999 B", "1.2 kB", "1.2 MB"])
+        self.assertEqual([short(n) for n in (5, 12345, 1234567)], ["5", "12.3K", "1.2M"])

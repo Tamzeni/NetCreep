@@ -1,0 +1,3 @@
+<nav class="ranges" aria-label="Time range">
+  {% for name in ranges %}<a href="{% querystring range=name %}" {% if name == range %}aria-current="true"{% endif %}>{{ name }}</a>{% endfor %}
+</nav>

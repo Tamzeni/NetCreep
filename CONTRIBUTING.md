@@ -13,6 +13,17 @@ Security problems: see [SECURITY.md](SECURITY.md), not the issue tracker.
 
 By contributing you agree that your contribution is licensed under the MIT License, see [LICENSE](LICENSE).
 
+## Running the checks
+
+```sh
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/ruff check . && .venv/bin/ruff format .
+.venv/bin/python manage.py test
+```
+
+A pull request also captures real traffic on Linux and macOS, builds the Docker image, and opens every page in a
+browser (light and dark, desktop and phone). The pictures are attached to the run as `pages`.
+
 ## Leak scan
 
 Every commit is scanned for secrets, personal details and captured traffic (emails, phone numbers,

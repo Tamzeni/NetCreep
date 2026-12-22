@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}Dashboard{% endblock %}
+{% block content %}
+<h1>Dashboard</h1>
+
+<dl class="tiles">
+  <div class="tile"><dt>Download</dt><dd data-live="download">-</dd></div>
+  <div class="tile"><dt>Upload</dt><dd data-live="upload">-</dd></div>
+  <div class="tile"><dt>Packets per second</dt><dd><span data-live="packets">-</span> <small data-dropped hidden></small></dd></div>
+  <div class="tile"><dt>Devices online</dt><dd>{{ devices_online }} <small>of {{ devices_total }} seen</small></dd></div>
+  <div class="tile"><dt>CPU</dt><dd data-live="cpu">-</dd></div>
+  <div class="tile"><dt>Memory</dt><dd data-live="memory">-</dd></div>
+</dl>
+
+<section class="panel">
+  {% url "charts" as charts_url %}
+  {% include "parts/chart.html" with src=charts_url|add:"?range=1h" unit="rate" lines="download:Download,upload:Upload" title="Network speed, last hour" %}
+</section>
+
+<div class="columns">
+  <details class="panel" open data-keep="alerts">
+    <summary>Open alerts</summary>
+    {% for alert in alerts %}
+    <article class="alert">
+      <h3>{{ alert.title }}</h3>
+      <div class="meta"><span class="severity {{ alert.severity }}">{{ alert.get_severity_display }}</span><span>{{ alert.last_seen|when }}</span></div>
+    </article>
+    {% empty %}<p class="empty">Nothing needs your attention.</p>{% endfor %}
+    <p class="small"><a href="{% url 'alerts' %}">All alerts</a></p>
+  </details>
+
+  <details class="panel" open data-keep="busiest">
+    <summary>Busiest devices, last hour</summary>
+    {% if busiest %}
+    <div class="scroll"><table>
+      <thead><tr><th>Device</th><th class="num">Data</th><th><span class="muted">Share of the busiest</span></th></tr></thead>
+      <tbody>{% for row in busiest %}
+        <tr><td class="break"><a href="{% url 'device' row.device.pk %}">{{ row.device }}</a></td><td class="num">{{ row.used|amount }}</td><td>{% include "parts/bar.html" with share=row.share %}</td></tr>
+      {% endfor %}</tbody>
+    </table></div>
+    {% else %}<p class="empty">No device has been seen in the last hour.</p>{% endif %}
+    <p class="small"><a href="{% url 'devices' %}">All devices</a></p>
+  </details>
+</div>
+
+<details class="panel" open data-keep="packets">
+  <summary>Latest packets</summary>
+  <div class="scroll"><table>
+    <thead><tr><th>Time</th><th>Type</th><th>From</th><th>To</th><th class="num">Size</th></tr></thead>
+    <tbody data-packets><tr><td colspan="5" class="empty">Waiting for packets</td></tr></tbody>
+  </table></div>
+</details>
+{% endblock %}

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}Packets{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Packets</h1>
+  <div class="row">
+    <a class="button" href="{% url 'export_packets' 'csv' %}{% querystring page=None %}">Export CSV</a>
+    <a class="button" href="{% url 'export_packets' 'json' %}{% querystring page=None %}">Export JSON</a>
+  </div>
+</div>
+<form class="row panel" role="search">
+  {{ form.as_div }}
+  <button class="primary">Filter</button>
+  <a class="button" href="{% url 'packets' %}">Clear</a>
+</form>
+<section class="panel">
+  <p class="muted small">{{ page.paginator.count }} packet{{ page.paginator.count|pluralize }}</p>
+  {% if page.object_list %}
+  <div class="scroll"><table>
+    <thead><tr><th>Time</th><th>Type</th><th>From</th><th>To</th><th class="num">Size</th></tr></thead>
+    <tbody>{% for p in page %}
+      <tr>
+        <td class="nowrap">{{ p.time|when }}</td>
+        <td class="nowrap"><span class="tag">{{ p.protocol }}</span> {% firstof p.destination_port|service p.source_port|service "" %}</td>
+        <td class="break">{% endpoint p.source p.source_port names %}</td>
+        <td class="break">{% endpoint p.destination p.destination_port names %}</td>
+        <td class="num">{{ p.size|amount }}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% include "parts/pages.html" %}
+  {% else %}<p class="empty">No packets match.</p>{% endif %}
+</section>
+{% endblock %}

@@ -1,0 +1,36 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}Traffic{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Traffic</h1>
+  {% include "parts/ranges.html" %}
+</div>
+
+<dl class="tiles">
+  <div class="tile"><dt>Data</dt><dd>{{ current.bytes|amount }} <small>{% if change.bytes is None %}Nothing to compare with yet{% else %}{{ change.bytes|stringformat:"+d" }} % against the {{ range }} before{% endif %}</small></dd></div>
+  <div class="tile"><dt>Packets</dt><dd>{{ current.packets|short }} <small>{% if change.packets is None %}Nothing to compare with yet{% else %}{{ change.packets|stringformat:"+d" }} % against the {{ range }} before{% endif %}</small></dd></div>
+</dl>
+
+<section class="panel">
+  {% url "charts" as charts_url %}
+  {% include "parts/chart.html" with src=charts_url|add:"?range="|add:range unit="rate" lines="tcp:TCP,udp:UDP,other:Other" title="Speed by protocol" %}
+</section>
+
+<section class="panel">
+  <h2>Protocols</h2>
+  {% if protocols %}
+  <div class="scroll"><table>
+    <thead><tr><th>Protocol</th><th class="num">Packets</th><th class="num">Data</th><th><span class="muted">Against the biggest</span></th></tr></thead>
+    <tbody>{% for row in protocols %}<tr><td>{{ row.protocol }}</td><td class="num">{{ row.packets|short }}</td><td class="num">{{ row.bytes|amount }}</td><td>{% include "parts/bar.html" with share=row.share %}</td></tr>{% endfor %}</tbody>
+  </table></div>
+  {% else %}<p class="empty">Nothing recorded in this time.</p>{% endif %}
+</section>
+
+<div class="columns">
+  {% include "parts/top.html" with title="Biggest senders" rows=sources kind="source" %}
+  {% include "parts/top.html" with title="Biggest receivers" rows=destinations kind="destination" %}
+  {% include "parts/top.html" with title="Busiest ports" rows=ports kind="port" %}
+</div>
+<p class="small muted">These three tables come from the {{ stored }} stored packets in this range. {% if oldest %}The oldest packet kept is from {{ oldest|when }}.{% endif %} The totals and the chart cover everything.</p>
+{% endblock %}

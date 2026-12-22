@@ -1,40 +1,65 @@
+"""Django settings. What a user may change comes from the environment or .env, see .env.example."""
+
+import contextlib
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
+from django.core.management.utils import get_random_secret_key
+from django.utils.csp import CSP
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
-
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+load_dotenv(BASE_DIR / ".env")
 
-# Security Settings
-SECRET_KEY = os.getenv("SECRET_KEY")
-DEBUG = os.getenv("DEBUG", "True") == "True"
 
-# Hosts and CORS Configuration
-ALLOWED_HOSTS = [
-    host.strip()
-    for host in os.getenv("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
-    if host.strip()
-]
-CORS_ALLOWED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        "SECURITY_CORS_ALLOWED_ORIGINS", "http://localhost:8000"
-    ).split(",")
-    if origin.strip()
-]
-CSRF_TRUSTED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv(
-        "SECURITY_CSRF_TRUSTED_ORIGINS", "http://localhost:8000"
-    ).split(",")
-    if origin.strip()
-]
+def env(name, default=""):
+    return os.environ.get(f"NETCREEP_{name}", "").strip() or default
 
-# Application Definition
+
+def env_bool(name, default=False):
+    return env(name, str(default)).lower() in ("1", "true", "yes", "on")
+
+
+def env_list(name, default=""):
+    return [item.strip() for item in env(name, default).split(",") if item.strip()]
+
+
+def hand_over(path):
+    """The agent runs as root and the web interface does not: give what root creates to the folder's owner."""
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        owner = path.parent.stat()
+        os.chown(path, owner.st_uid, owner.st_gid)
+
+
+# The database holds who visited what on the network, so only its owner may open the folder.
+DATA_DIR = Path(env("DATA_DIR", str(BASE_DIR / "data")))
+if not DATA_DIR.exists():
+    DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    hand_over(DATA_DIR)
+
+
+def secret_key():
+    if key := env("SECRET_KEY"):
+        return key
+    path = DATA_DIR / "secret_key"
+    if not path.exists():
+        # Written aside and then linked, so two processes starting together agree on one key.
+        draft = DATA_DIR / f"secret_key.{os.getpid()}"
+        draft.touch(mode=0o600)
+        draft.write_text(get_random_secret_key())
+        hand_over(draft)
+        with contextlib.suppress(FileExistsError):
+            os.link(draft, path)
+        draft.unlink()
+    return path.read_text()
+
+
+SECRET_KEY = secret_key()
+DEBUG = env_bool("DEBUG")
+ALLOWED_HOSTS = env_list("ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]")
+CSRF_TRUSTED_ORIGINS = env_list("TRUSTED_ORIGINS")
+
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
@@ -42,167 +67,109 @@ INSTALLED_APPS = [
     "django.contrib.sessions",
     "django.contrib.messages",
     "django.contrib.staticfiles",
-    # Third-party apps
-    "channels",
-    "corsheaders",
-    "django_ratelimit",
-    "axes",
-    "defender",
-    # Project apps
     "monitor",
-    "netcreep",
 ]
 
-# Middleware Configuration
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
-    "corsheaders.middleware.CorsMiddleware",
+    "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
-    "axes.middleware.AxesMiddleware",
+    "django.contrib.auth.middleware.LoginRequiredMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
 
-# Database Configuration
-DATABASES = {
-    "default": {
-        "ENGINE": os.getenv("DB_ENGINE", "django.db.backends.postgresql"),
-        "NAME": os.getenv("DB_NAME", "netcreep_db"),
-        "USER": os.getenv("DB_USER", "postgres"),
-        "PASSWORD": os.getenv("DB_PASSWORD", "root"),
-        "HOST": os.getenv("DB_HOST", "localhost"),
-        "PORT": os.getenv("DB_PORT", "5432"),
-    }
-}
-
-# Email Configuration
-EMAIL_BACKEND = os.getenv(
-    "EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend"
-)
-EMAIL_HOST = os.getenv("EMAIL_HOST", "smtp.hostinger.com")
-EMAIL_PORT = int(os.getenv("EMAIL_PORT", 587))
-EMAIL_USE_TLS = os.getenv("EMAIL_USE_TLS", "True") == "True"
-EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
-EMAIL_HOST_PASSWORD = os.getenv("EMAIL_HOST_PASSWORD")
-DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "NetCreep Monitoring")
-
-# Validate critical email configurations
-if not all([EMAIL_HOST, EMAIL_HOST_USER, EMAIL_HOST_PASSWORD]):
-    import warnings
-
-    warnings.warn(
-        "Email configuration is incomplete. Some email functionalities may not work.",
-        RuntimeWarning,
-    )
-
-# Logging Configuration
-LOGGING = {
-    "version": 1,
-    "disable_existing_loggers": False,
-    "handlers": {
-        "file": {
-            "level": os.getenv("LOGGING_LEVEL", "WARNING"),
-            "class": "logging.FileHandler",
-            "filename": os.path.join(BASE_DIR, "logs", "app.log"),
-        },
-        "console": {
-            "level": os.getenv("LOGGING_LEVEL", "WARNING"),
-            "class": "logging.StreamHandler",
-        },
-    },
-    "loggers": {
-        "django": {
-            "handlers": ["file", "console"],
-            "level": os.getenv("LOGGING_LEVEL", "WARNING"),
-            "propagate": True,
-        },
-        "monitor": {
-            "handlers": ["file", "console"],
-            "level": os.getenv("LOGGING_LEVEL", "WARNING"),
-            "propagate": True,
-        },
-    },
-}
-
-# Rate Limiting Configuration
-RATELIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", 50))
-RATELIMIT_PERIOD = int(os.getenv("RATE_LIMIT_PERIOD", 3600))
-
-# Network Capture Settings
-CAPTURE_INTERFACES = os.getenv("CAPTURE_INTERFACES", "WiFi,Ethernet").split(",")
-MAX_PACKET_STORE = int(os.getenv("MAX_PACKET_STORE", 50000))
-PACKET_CLEANUP_INTERVAL = int(os.getenv("PACKET_CLEANUP_INTERVAL", 7200))
-
-# IP Whitelisting
-ALLOWED_IP_RANGES = os.getenv("ALLOWED_IP_RANGES", "127.0.0.1/32,192.168.1.0/24").split(
-    ","
-)
-
-# Optional Security Enhancements (always on)
-SESSION_COOKIE_HTTPONLY = True
-CSRF_COOKIE_HTTPONLY = True
-X_FRAME_OPTIONS = "DENY"
-
-# Static and Media Files
-STATIC_URL = "/static/"
-STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
-STATICFILES_DIRS = [
-    os.path.join(BASE_DIR, 'static'),
-]
-MEDIA_URL = "/media/"
-MEDIA_ROOT = BASE_DIR / "media"
-
-# Channels Configuration
-ASGI_APPLICATION = "netcreep.asgi.application"
-CHANNEL_LAYERS = {
-    'default': {
-        'BACKEND': 'channels.layers.InMemoryChannelLayer'
-    }
-}
-
-# Root URL Configuration
 ROOT_URLCONF = "netcreep.urls"
-
-# WSGI Application
 WSGI_APPLICATION = "netcreep.wsgi.application"
 
-# Templates Configuration
 TEMPLATES = [
     {
-        'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [BASE_DIR / 'templates'],
-        'APP_DIRS': True,
-        'OPTIONS': {
-            'context_processors': [
-                'django.template.context_processors.debug',
-                'django.template.context_processors.request',
-                'django.contrib.auth.context_processors.auth',
-                'django.contrib.messages.context_processors.messages',
+        "BACKEND": "django.template.backends.django.DjangoTemplates",
+        "DIRS": [BASE_DIR / "templates"],
+        "APP_DIRS": True,
+        "OPTIONS": {
+            "context_processors": [
+                "django.template.context_processors.request",
+                "django.contrib.auth.context_processors.auth",
+                "django.contrib.messages.context_processors.messages",
+                "monitor.views.shell",
             ],
         },
     },
 ]
 
-# Default Primary Key Type
-DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
-
-# Caching Configuration
-CACHES = {
-    'default': {
-        'BACKEND': 'django_redis.cache.RedisCache',
-        'LOCATION': 'redis://127.0.0.1:6379/1',  # Update port if necessary
-        'OPTIONS': {
-            'CLIENT_CLASS': 'django_redis.client.DefaultClient',
-        }
+# WAL lets the web interface read while the agent writes.
+DATABASES = {
+    "default": {
+        "ENGINE": "django.db.backends.sqlite3",
+        "NAME": DATA_DIR / "netcreep.sqlite3",
+        "OPTIONS": {
+            "timeout": 20,
+            "transaction_mode": "IMMEDIATE",
+            "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        },
     }
 }
 
-# Authentication Backends
-AUTHENTICATION_BACKENDS = [
-    'axes.backends.AxesStandaloneBackend',
-    'django.contrib.auth.backends.ModelBackend',
+# Sign-in and browser protections
+AUTHENTICATION_BACKENDS = ["monitor.auth.ThrottledBackend"]
+AUTH_PASSWORD_VALIDATORS = [
+    {"NAME": f"django.contrib.auth.password_validation.{name}"}
+    for name in (
+        "UserAttributeSimilarityValidator",
+        "MinimumLengthValidator",
+        "CommonPasswordValidator",
+        "NumericPasswordValidator",
+    )
 ]
+LOGIN_URL = "login"
+LOGIN_REDIRECT_URL = "dashboard"
+LOGOUT_REDIRECT_URL = "login"
+X_FRAME_OPTIONS = "DENY"
+SECURE_CSP = {
+    "default-src": [CSP.SELF],
+    "img-src": [CSP.SELF, "data:"],
+    "object-src": [CSP.NONE],
+    "base-uri": [CSP.NONE],
+    "form-action": [CSP.SELF],
+    "frame-ancestors": [CSP.NONE],
+}
+if env_bool("HTTPS"):
+    SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = True
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+
+# Alert notifications
+NOTIFY_MIN = env("NOTIFY_MIN", "medium").lower()
+if NOTIFY_MIN not in ("info", "low", "medium", "high", "critical"):
+    raise ImproperlyConfigured("NETCREEP_NOTIFY_MIN must be info, low, medium, high or critical.")
+WEBHOOK_URL = env("WEBHOOK_URL")
+ALERT_EMAILS = env_list("ALERT_EMAILS")
+DEFAULT_FROM_EMAIL = env("EMAIL_FROM", "netcreep@localhost")
+EMAIL_HOST = env("EMAIL_HOST", "localhost")
+EMAIL_PORT = int(env("EMAIL_PORT", "587"))
+EMAIL_USE_TLS = env_bool("EMAIL_TLS", True)
+EMAIL_HOST_USER = env("EMAIL_USER")
+EMAIL_HOST_PASSWORD = env("EMAIL_PASSWORD")
+EMAIL_TIMEOUT = 10
+
+# Static files are served straight from the static folder: no collectstatic step.
+STATIC_URL = "static/"
+STATICFILES_DIRS = [BASE_DIR / "static"]
+WHITENOISE_USE_FINDERS = True
+
+# Times are stored in UTC and shown in the browser's own time zone.
+USE_TZ = True
+TIME_ZONE = "UTC"
+LANGUAGE_CODE = "en-us"
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"line": {"format": "{asctime} {levelname} {message}", "style": "{"}},
+    "handlers": {"console": {"class": "logging.StreamHandler", "formatter": "line"}},
+    "loggers": {"monitor": {"handlers": ["console"], "level": "INFO"}},
+}
