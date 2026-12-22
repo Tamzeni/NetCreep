@@ -92,7 +92,9 @@ export NETCREEP_DATA_DIR=/tmp/netcreep-demo
 .venv/bin/python manage.py agent --read capture.pcap
 ```
 
-History older than the days you keep (30 at first) is removed again when the agent next runs.
+When the agent next runs it removes history older than the days you keep (30 at first), and the oldest packets over
+the number you keep (100,000 at first). To study an older file next to a running agent, import it into a folder of its
+own, set with `NETCREEP_DATA_DIR` as above.
 
 ## Settings
 
@@ -125,9 +127,8 @@ meet only in the database. Frames are read by hand-written parsing that treats e
 nothing from other servers.
 
 Addresses and names on a network are easy to make up, so what they can add is limited: at most 100 new devices, 1000
-new sites and 20 new alerts of each kind are recorded one by one in a minute, and one alert says so when there were
-more. When packets come
-faster than the machine can follow, the dashboard says how many were missed.
+new sites and 20 new alerts of each kind are recorded one by one in a minute, and after the first hour one alert says
+so when there were more. When packets come faster than the machine can follow, the dashboard says how many were missed.
 
 Built with [Django](https://www.djangoproject.com), [Scapy](https://scapy.net),
 [psutil](https://github.com/giampaolo/psutil), [Waitress](https://github.com/Pylons/waitress) and

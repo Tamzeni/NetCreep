@@ -22,6 +22,8 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from scapy.layers.dhcp import BOOTP, DHCP
 from scapy.layers.dns import DNS, DNSQR, DNSRR
+from scapy.layers.inet import UDP
+from scapy.layers.inet6 import IPv6
 from scapy.layers.l2 import CookedLinux, Ether
 from scapy.packet import Raw
 from scapy.utils import wrpcap, wrpcapng
@@ -124,6 +126,33 @@ class StoreTest(TestCase):
         self.assertEqual((Site.objects.get().count, Alert.objects.get().count), (2, 2))
         self.assertEqual(Device.objects.get().ip, LAPTOP_IP)
 
+    def test_a_batch_that_spans_hours(self):
+        """An imported file comes in batches of 5000 packets, whatever time they took."""
+        BlockEntry.objects.create(value=REMOTE)
+        self.agent.reload_blocklist()
+        question = udp(DNS(qd=DNSQR(qname="mail.example.org")))
+        link_local = bytes(Ether(src=LAPTOP) / IPv6(src="fe80::20", dst="ff02::fb") / UDP(sport=5353, dport=5353))
+        start = self.now - 7200
+        frames = [tcp(), question, tcp(), question, link_local]
+        self.agent.store([parse(raw, start + 60 * n) for n, raw in enumerate(frames)])
+        times = {
+            Device.objects.get(): (0, 4),
+            Site.objects.get(): (1, 3),
+            Alert.objects.get(kind="blocked"): (0, 2),
+        }
+        for row, (first, last) in times.items():
+            expected = moment(start + 60 * first), moment(start + 60 * last)
+            self.assertEqual((row.first_seen, row.last_seen), expected, row)
+        self.assertEqual(Device.objects.get().ip, LAPTOP_IP, "not the IPv6 address it used last")
+
+    def test_a_big_network_in_the_first_hour_is_no_flood(self):
+        frames = [arp(f"10.0.{n}.1", f"02:00:00:00:01:{n:02x}") for n in range(agent_module.NEW_DEVICES + 20)]
+        self.capture(*frames)
+        self.assertEqual((Device.objects.count(), Alert.objects.count()), (agent_module.NEW_DEVICES, 0))
+        self.now += 60
+        self.capture(*frames)
+        self.assertEqual(Device.objects.filter(known=True).count(), len(frames))
+
     def test_a_site_belongs_to_the_device_that_asked(self):
         def ask(mac):
             frame = Ether(udp(DNS(qd=DNSQR(qname="mail.example.org"))))
@@ -224,6 +253,18 @@ class StoreTest(TestCase):
         self.assertEqual((Packet.objects.count(), Alert.objects.get().kind), (2, "arp"))
         self.assertEqual(Device.objects.get(mac=STRANGER).hostname, "stranger")
 
+    def test_a_failed_batch_uses_up_no_limits(self):
+        self.capture(tcp())
+        self.agent.live_since -= timedelta(days=1)
+        for n in range(15):
+            self.agent.queue.put(parse(arp(f"10.0.0.{n}", f"02:00:00:00:01:{n:02x}"), self.now))
+        with mock.patch.object(self.agent, "report_trouble", side_effect=OSError("disk full")):
+            self.assertRaises(OSError, self.agent.store_waiting)
+        self.assertFalse(Alert.objects.exists())
+        self.agent.store_waiting()
+        self.assertEqual(Alert.objects.filter(kind="device").count(), 15)
+        self.assertFalse(Alert.objects.filter(kind="flood").exists())
+
     def read(self, write, *packets):
         with tempfile.TemporaryDirectory() as folder, mock.patch("pathlib.Path.exists", return_value=True):
             path = str(Path(folder, "sample"))
@@ -247,6 +288,11 @@ class StoreTest(TestCase):
         out = self.read(wrpcap, CookedLinux(src=bytes.fromhex(LAPTOP.replace(":", "")), lladdrlen=6) / Raw(inside))
         self.assertIn("Imported 1 of 1", out)
         self.assertEqual(Device.objects.get().mac, LAPTOP)
+
+    def test_import_says_when_its_packets_will_not_stay(self):
+        self.assertNotIn("to keep", self.read(wrpcap, Ether(tcp())))
+        Config.objects.update(max_packets=1)
+        self.assertIn("more than the 1 packets to keep", self.read(wrpcap, Ether(tcp())))
 
     def test_import_of_a_damaged_file(self):
         good, bad = Ether(tcp()), Ether(tcp())
@@ -403,6 +449,36 @@ class MinuteTest(TestCase):
             self.agent.report(1)
             self.assertEqual(AgentStatus.load().error, "")
 
+    def test_without_a_network(self):
+        def card(up, flags):
+            return mock.Mock(isup=up, flags=flags)
+
+        stats = {"lo": card(True, "up,loopback,running"), "eth9": card(False, "broadcast")}
+        address = [mock.Mock(family=mock.Mock())]
+        address[0].family.name = "AF_INET"
+        with (
+            mock.patch.multiple(Capture, start=mock.DEFAULT, stop=mock.DEFAULT, is_alive=lambda self: True),
+            mock.patch.object(psutil, "net_if_stats", return_value=stats),
+            mock.patch.object(psutil, "net_if_addrs", return_value=dict.fromkeys(stats, address)),
+        ):
+            for chosen, error in (
+                ([], "This machine has no network connection."),
+                (["eth9"], "eth9 is not connected."),
+                (["lo"], ""),
+            ):
+                Config.objects.update(interfaces=chosen)
+                self.agent.follow_config()
+                self.agent.report(1)
+                status = AgentStatus.load()
+                self.assertEqual((status.capturing, status.error), (["lo"] if chosen == ["lo"] else [], error))
+
+    def test_a_quiet_minute_is_told_from_one_nobody_recorded(self):
+        self.agent.finish_minute(self.minute - 2)
+        self.agent.capture = mock.Mock(**{"is_alive.return_value": True})
+        for _ in range(2):
+            self.agent.finish_minute(self.minute - 1)
+        self.assertEqual(list(Traffic.objects.values_list("minute", "bytes")), [(self.minute - 1, 0)])
+
     def test_a_round_of_the_agent(self):
         capture = mock.patch.multiple(Capture, start=mock.DEFAULT, stop=mock.DEFAULT, is_alive=lambda self: True)
         with capture:
@@ -434,7 +510,9 @@ class ProcessTest(SimpleTestCase):
         with tempfile.TemporaryDirectory() as folder:
             wrpcap(f"{folder}/sample.pcap", [Ether(tcp())])
             (home := Path(folder, "home")).mkdir()
-            env = os.environ | {"HOME": str(home), "NETCREEP_DATA_DIR": f"{folder}/data"}
+            (data := Path(folder, "data")).mkdir()
+            data.chmod(0o755)
+            env = os.environ | {"HOME": str(home), "NETCREEP_DATA_DIR": str(data)}
             env.pop("XDG_CACHE_HOME", None), env.pop("XDG_CONFIG_HOME", None)
 
             def manage(*args):
@@ -445,6 +523,8 @@ class ProcessTest(SimpleTestCase):
 
             manage("migrate", "-v", "0")
             self.assertIn("Imported 1 of 1", manage("agent", "--read", f"{folder}/sample.pcap"))
+            modes = {path.name: oct(path.stat().st_mode)[-3:] for path in data.iterdir()}
+            self.assertEqual(modes, {"secret_key": "600", "netcreep.sqlite3": "600"}, "though the folder is open")
             code = "from monitor.agent import conf; print(bool(conf.L2listen and conf.ifaces and conf.route))"
             self.assertIn("True", manage("shell", "-v", "0", "-c", code))
             self.assertEqual(
@@ -473,6 +553,20 @@ class CaptureTest(SimpleTestCase):
         self.assertEqual(capture.error, "")
         self.assertLess(sock.recv_raw.call_count, 40)
 
+    def test_an_interface_that_stopped_working_is_reported(self):
+        working, dead = (mock.Mock(**{"get_stats.return_value": (0, 0)}) for _ in range(2))
+        working.recv_raw.return_value = (Ether, tcp(), 1.0)
+        dead.recv_raw.return_value = (None, None, None)
+        working.select.return_value = [working, dead]
+        with (
+            mock.patch.object(agent_module.conf, "L2listen", side_effect=[working, dead]),
+            mock.patch.object(agent_module, "FAILED_READS", 5),
+        ):
+            capture = Capture(["en0", "en7"], "", queue.Queue())
+            capture.start()
+            capture.join(5)
+        self.assertEqual(capture.error, "en7 cannot be read any more.")
+
 
 class AlertTest(TestCase):
     def setUp(self):
@@ -485,6 +579,9 @@ class AlertTest(TestCase):
         self.assertEqual(Alert.objects.get(kind="flood").count, 30)
         alerts.raise_alert(FINDING._replace(key="later"), timezone.now() + timedelta(minutes=2))
         self.assertTrue(Alert.objects.filter(key="later").exists())
+
+    def test_every_kind_at_its_limit_fits_the_queue(self):
+        self.assertGreaterEqual(alerts.waiting._initial_value, len(Alert.Kind.values) * (alerts.MAX_NEW + 1))
 
     def test_waiting_notifications_are_limited(self):
         with (

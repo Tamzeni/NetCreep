@@ -2,9 +2,11 @@ import csv
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import timedelta
 from io import StringIO
 from pathlib import Path
@@ -18,12 +20,14 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
+from monitor.management.commands import web
 from monitor.models import (
     AgentStatus,
     Alert,
     BlockEntry,
     Config,
     Device,
+    DeviceTraffic,
     Packet,
     Rule,
     Site,
@@ -112,10 +116,21 @@ class DemoTest(Web):
         self.assertGreater(day["memory"][-1], 50)
 
     def test_a_chart_tells_no_record_from_no_traffic(self):
-        Traffic.objects.all().delete()
+        Config.objects.update_or_create(pk=1, defaults={"keep_days": 1})
+        now = int(time.time() // 60)
+        Traffic.objects.create(minute=now - 3 * 1440, protocol="TCP", bytes=1)
+        Traffic.objects.filter(minute=now - 30).update(bytes=0)
         data = json.loads(self.text("charts", query="?range=1h"))
-        self.assertEqual(set(data["tcp"]), {0}, "the agent was running and saw none")
+        self.assertEqual((data["tcp"].count(0), None in data["tcp"]), (1, False), "it was listening, and heard nothing")
+        week = {q: json.loads(self.text("charts", query=q)) for q in ("?range=7d", "?range=7d&device=2")}
+        heard = [sum(v is not None for v in d[key]) for d, key in zip(week.values(), ("tcp", "down"), strict=True)]
+        self.assertEqual(heard[0] - heard[1], 1, "the totals stay longer than the history of a device")
+        Traffic.objects.update(bytes=0)
+        self.assertNotIn("<td>TCP", self.text("traffic"))
+        Traffic.objects.all().delete()
+        self.assertEqual(set(json.loads(self.text("charts", query="?range=1h"))["tcp"]), {None}, "paused")
         SystemStat.objects.all().delete()
+        DeviceTraffic.objects.all().delete()
         for query in ("?range=1h", "?range=1h&device=2", "?device=%C2%B2", f"?device={'9' * 30}"):
             data = json.loads(self.text("charts", query=query))
             self.assertEqual({v for key in data.keys() - {"times", "step"} for v in data[key]}, {None}, query)
@@ -411,6 +426,19 @@ class SetupTest(SimpleTestCase):
             self.assertEqual(
                 [oct(p.stat().st_mode)[-3:] for p in (Path(folder), Path(folder, "secret_key"))], ["700", "600"]
             )
+
+    def test_the_data_folder_has_to_be_a_full_path(self):
+        for folder in ("~/netcreep-data", "data"):
+            with self.assertRaises(subprocess.CalledProcessError) as caught:
+                self.run_settings(folder, "")
+            self.assertIn("NETCREEP_DATA_DIR has to be a full path", caught.exception.stderr)
+        self.assertFalse(Path(settings.BASE_DIR, "~").exists())
+
+    def test_an_address_the_web_interface_cannot_have(self):
+        with socket.create_server(("127.0.0.1", 0)) as taken, mock.patch.object(web, "check_database"):
+            for listen in (f"127.0.0.1:{taken.getsockname()[1]}", "127.0.0.1", "nonsense:x"):
+                with self.settings(LISTEN=listen), self.assertRaisesMessage(CommandError, "NETCREEP_LISTEN"):
+                    call_command("web")
 
     def test_root_creates_nothing_for_somebody_else(self):
         with tempfile.TemporaryDirectory() as parent:

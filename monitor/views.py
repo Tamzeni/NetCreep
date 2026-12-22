@@ -170,7 +170,7 @@ def traffic(request):
     }
 
     protocols = (
-        Traffic.objects.filter(minute__gt=now - span)
+        Traffic.objects.filter(minute__gt=now - span, bytes__gt=0)
         .values("protocol")
         .annotate(bytes=Sum("bytes"), packets=Sum("packets"))
         .order_by("-bytes")
@@ -464,18 +464,18 @@ def charts(request):
     def slotted(model, **where):
         return model.objects.filter(**covered, **where).annotate(slot=F("minute") / step).values("slot")
 
-    recorded = {
-        slot for model in (Traffic, SystemStat) for slot in slotted(model).values_list("slot", flat=True).distinct()
-    }
+    recorded = set(slotted(Traffic).values_list("slot", flat=True).distinct())  # it has a row for a quiet minute too
 
     def rate(rows, field):
         totals = by_slot(rows.annotate(total=Sum(field)), slots, "total")
         # The newest slot is still filling up: divide by the part of it that has passed.
         seconds = [60 * (min((slot + 1) * step - 1, end) - slot * step + 1) for slot in slots]
         parts = zip(slots, totals, seconds, strict=True)
-        return [(total or 0) / s if slot in recorded else None for slot, total, s in parts]
+        return [(total or 0) / s if total is not None or slot in recorded else None for slot, total, s in parts]
 
     if pk := request.GET.get("device"):
+        # Totals by protocol stay longer than the history of devices.
+        recorded = {slot for slot in recorded if slot * step >= end - Config.load().keep_days * 1440}
         rows = slotted(DeviceTraffic, device_id=int(pk) if pk.isdecimal() and len(pk) < 19 else 0)
         return JsonResponse(data | {"down": rate(rows, "bytes_in"), "up": rate(rows, "bytes_out")})
 

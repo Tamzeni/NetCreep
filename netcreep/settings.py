@@ -32,8 +32,12 @@ def may_create(path):
     return os.geteuid() != 0 or folder.stat().st_uid == 0
 
 
-# The database holds who visited what on the network, so only its owner may open the folder.
+# The database holds who visited what on the network, and the sessions. Only its owner may read it, also in a folder
+# that was there before and is open to everybody.
+os.umask(0o077)
 DATA_DIR = Path(env("DATA_DIR", str(BASE_DIR / "data")))
+if not DATA_DIR.is_absolute():  # "~" is not looked up here, and under sudo it would be another folder
+    raise ImproperlyConfigured("NETCREEP_DATA_DIR has to be a full path, one that starts with /.")
 if may_create(DATA_DIR):
     DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 

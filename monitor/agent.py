@@ -21,7 +21,7 @@ from django.db.models import F, Max, Min
 from scapy.config import conf
 from scapy.utils import RawPcapReader
 
-from .alerts import raise_alert, stretch
+from .alerts import opened, raise_alert, stretch
 from .detect import Blocklist, Detector, Finding, flood, is_lan
 from .models import (
     AgentStatus,
@@ -55,6 +55,7 @@ FINDINGS_AT_ONCE = 100  # of one kind
 MAX_ALERTS = 1_000  # of one kind
 MAX_DEVICE_MINUTES = 5_000_000  # about 250 MB
 TOTALS_KEPT = 61 * 1440  # minutes: a month and the month before it
+FAILED_READS = 100  # in a row, about a second
 
 
 def moment(seconds):
@@ -71,13 +72,16 @@ def find_default_interface():
         logger.exception("Could not work out the default interface")
 
 
-def interfaces():
+def interfaces(loopback=True):
     """Interfaces that are up and have an address, the default one first."""
     stats = psutil.net_if_stats()
     names = [
         name
         for name, addresses in psutil.net_if_addrs().items()
-        if name in stats and stats[name].isup and any(a.family.name in ("AF_INET", "AF_INET6") for a in addresses)
+        if name in stats
+        and stats[name].isup
+        and any(a.family.name in ("AF_INET", "AF_INET6") for a in addresses)
+        and (loopback or "loopback" not in stats[name].flags)
     ]
     default = str(getattr(conf.iface, "name", conf.iface))
     return sorted(names, key=lambda name: (name != default, name))
@@ -108,7 +112,7 @@ class Capture(threading.Thread):
         self.names, self.bpf, self.out = names, bpf, out
         self.stopping = threading.Event()
         self.error, self.dropped = "", 0
-        self.counted = {}
+        self.counted, self.failed = {}, Counter()
 
     def run(self):
         sockets, asked = [], time.monotonic()
@@ -119,6 +123,9 @@ class Capture(threading.Thread):
             while not self.stopping.is_set():
                 for sock in sockets[0].select(sockets, 0.5):
                     link, raw, when = sock.recv_raw()
+                    self.failed[sock] = self.failed[sock] + 1 if raw is None else 0
+                    if self.failed[sock] > FAILED_READS:
+                        raise OSError(f"{self.names[sockets.index(sock)]} cannot be read any more.")
                     if raw is None:
                         time.sleep(0.01)  # on macOS Scapy hides that reading failed, and it would fail again at once
                     record = raw and parse(raw, float(when or time.time()), link=link.__name__)
@@ -166,7 +173,7 @@ class Agent:
         self.blocklist, self.blocklist_version = Blocklist(), None
         self.capture = None
         self.capture_retry = 0
-        self.missing = []  # chosen interfaces this machine does not have right now
+        self.missing = []  # chosen interfaces that are not connected right now
         self.live_since = AgentStatus.load().live_since
         self.stopping = threading.Event()
         self.samples = []  # system readings since the last full minute
@@ -181,12 +188,17 @@ class Agent:
 
     # Storing what was captured
 
+    def learning(self, when):
+        """The first hour of capturing, when everything is new."""
+        return self.live_since is None or abs(when - self.live_since) < LEARNING
+
     def room(self, table, limit, when):
         """False once `limit` new rows were added this minute."""
-        self.added[table, int(when // 60)] += 1
-        count = self.added[table, int(when // 60)]
-        if count == limit + 1:
-            raise_alert(flood(table), moment(when))
+        minute = int(when.timestamp() // 60)
+        self.added[table, minute] += 1
+        count = self.added[table, minute]
+        if count == limit + 1 and not self.learning(when):
+            raise_alert(flood(table), when)
         return count <= limit
 
     def store(self, records, trouble=None):
@@ -233,14 +245,17 @@ class Agent:
 
     def count_devices(self, records):
         """Returns the devices in this batch by hardware address."""
-        sent, received, latest = Counter(), Counter(), {}
+        sent, received, heard = Counter(), Counter(), {}
         for r in records:
             minute = int(r.time // 60)
             # ponytail: a public IPv6 address of a local machine is not credited to it, because behind a
             # router the same hardware address also carries everybody else's. Private addresses are.
             if r.source_mac and is_lan(r.source):
                 sent[r.source_mac, minute] += r.size
-                latest[r.source_mac] = r
+                first, last, ip = heard.get(r.source_mac, (r.time, r.time, r.source))
+                if "." in r.source or "." not in ip:  # most devices use both kinds, and know each other by IPv4
+                    ip = r.source
+                heard[r.source_mac] = min(first, r.time), max(last, r.time), ip
             if r.destination_mac and is_lan(r.destination):
                 received[r.destination_mac, minute] += r.size
             # A name counts from inside only: packets from the internet carry the router's hardware address.
@@ -252,16 +267,16 @@ class Agent:
 
         macs = {mac for mac, _ in sent | received} | self.hostnames.keys()
         devices = Device.objects.in_bulk(macs, field_name="mac")
-        for mac, r in latest.items():
-            seen = moment(r.time)
+        for mac, (first, last, ip) in heard.items():
+            first, last = moment(first), moment(last)
             device = devices.get(mac)
             if device is None:
-                if not self.room("new device", NEW_DEVICES, r.time):
+                if not self.room("new device", NEW_DEVICES, first):
                     continue
-                device = devices[mac] = self.meet(mac, r.source, seen)
-            if not device.ip or ("." in r.source and seen >= device.last_seen):
-                device.ip = r.source
-            device.first_seen, device.last_seen = min(device.first_seen, seen), max(device.last_seen, seen)
+                device = devices[mac] = self.meet(mac, ip, first)
+            if not device.ip or ("." in ip and last >= device.last_seen):
+                device.ip = ip
+            device.first_seen, device.last_seen = min(device.first_seen, first), max(device.last_seen, last)
         for mac in self.hostnames.keys() & devices.keys():
             devices[mac].hostname = self.hostnames[mac]
         for mac, minute in sent | received:
@@ -279,7 +294,7 @@ class Agent:
         return devices
 
     def meet(self, mac, ip, seen):
-        learning = self.live_since is None or abs(seen - self.live_since) < LEARNING
+        learning = self.learning(seen)
         if int(mac[:2], 16) & 2:
             vendor = "Private address"  # phones make these up to avoid being tracked
         else:
@@ -300,43 +315,47 @@ class Agent:
         return device
 
     def count_sites(self, records, devices):
-        counts, latest = Counter(), {}
+        counts, asked = Counter(), {}
         for r in records:
             if r.site:
                 key = r.source, r.source_mac if is_lan(r.source) else "", r.site[1]
                 counts[key] += 1
-                latest[key] = r
+                first, last, _ = asked.get(key, (r.time, r.time, ""))
+                asked[key] = min(first, r.time), max(last, r.time), r.site[0]
         for (client, mac, name), count in counts.most_common(SITES_AT_ONCE):
-            r = latest[client, mac, name]
-            seen, device = moment(r.time), devices.get(mac)
+            first, last, seen_in = asked[client, mac, name]
+            first, last, device = moment(first), moment(last), devices.get(mac)
             row = Site.objects.filter(client=client, device=device, name=name)
-            if row.update(count=F("count") + count, **stretch(seen)) or not self.room("new site", NEW_SITES, r.time):
+            if row.update(count=F("count") + count, **stretch(first, last)):
+                continue
+            if not self.room("new site", NEW_SITES, last):
                 continue
             Site.objects.create(
                 client=client,
                 name=name,
-                seen_in=r.site[0],
+                seen_in=seen_in,
                 count=count,
                 device=device,
-                first_seen=seen,
-                last_seen=seen,
+                first_seen=first,
+                last_seen=last,
             )
 
     def look_for_trouble(self, records):
-        """What in these records is worth an alert: each finding once, with when it was last seen and how often."""
+        """What in these records is worth an alert: each finding once, with when it was last and first seen and how
+        often."""
         found = {}
         for r in records:
             for finding in (*self.detector.check(r), *self.blocked(r)):
-                count = found[finding.key][2] if finding.key in found else 0
-                found[finding.key] = finding, moment(r.time), count + 1
-        return list(found.values())
+                _, last, first, count = found.get(finding.key, (finding, r.time, r.time, 0))
+                found[finding.key] = finding, max(last, r.time), min(first, r.time), count + 1
+        return [(finding, moment(last), moment(first), count) for finding, last, first, count in found.values()]
 
     def report_trouble(self, trouble):
         kinds = Counter()
-        for finding, when, count in trouble:
+        for finding, when, since, count in trouble:
             kinds[finding.kind] += 1
             if kinds[finding.kind] <= FINDINGS_AT_ONCE:
-                raise_alert(finding, when, count)
+                raise_alert(finding, when, count, since)
             elif kinds[finding.kind] == FINDINGS_AT_ONCE + 1:
                 raise_alert(flood(Alert.Kind(finding.kind).label.lower()), when)
 
@@ -364,7 +383,7 @@ class Agent:
     def sample(self):
         """Reads the machine's load and network speed."""
         now = time.monotonic()
-        wanted = self.capture.names if self.capture else interfaces()[:1]
+        wanted = self.capture.names if self.capture else interfaces(loopback=False)[:1]
         nics = psutil.net_io_counters(pernic=True)
         totals = [sum(getattr(nics[n], f) for n in wanted if n in nics) for f in ("bytes_recv", "bytes_sent")]
         rates = [0, 0]
@@ -384,6 +403,8 @@ class Agent:
 
     def finish_minute(self, minute):
         """Files the average of the past minute, checks the rules against it and tidies up."""
+        if self.capture and self.capture.is_alive():  # a row even without traffic, or it looks like nobody listened
+            Traffic.objects.get_or_create(minute=minute, protocol="TCP")
         if self.samples:
             averages = {k: statistics.fmean(s[k] for s in self.samples) for k in self.samples[0]}
             SystemStat.objects.update_or_create(minute=minute, defaults=averages)
@@ -467,9 +488,9 @@ class Agent:
         self.config = Config.load()
         self.reload_blocklist()
         present = psutil.net_if_stats()
-        self.missing = [name for name in self.config.interfaces if name not in present]
+        self.missing = [name for name in self.config.interfaces if name not in present or not present[name].isup]
         names = [name for name in self.config.interfaces if name in present]
-        names = names or ([] if self.missing else interfaces()[:1])
+        names = names or ([] if self.missing else interfaces(loopback=False)[:1])
         wanted = None if self.config.paused or not names else (names, self.config.bpf)
         running = self.capture and (self.capture.names, self.capture.bpf)
         failed = self.capture and not self.capture.is_alive()
@@ -508,7 +529,7 @@ class Agent:
             pk=1,
             defaults={
                 "heartbeat": time.time(),
-                "capturing": capture.names if alive else [],
+                "capturing": [name for name in capture.names if name not in self.missing] if alive else [],
                 "available": interfaces(),
                 "error": "" if self.config.paused else " ".join(problems),
                 "live": self.live,
@@ -538,6 +559,8 @@ class Agent:
         try:
             self.store(self.batch, self.trouble)
         except Exception:
+            self.added.clear()  # nothing of it was stored, so it used up none of the limits
+            opened.clear()
             if self.tries:
                 raise
             logger.exception("Giving up on %d packets", len(self.batch))
