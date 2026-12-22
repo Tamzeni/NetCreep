@@ -87,21 +87,15 @@ function drawChart(figure, data) {
     plot.append(label);
   }
   for (const line of lines) {
-    let path = "", start = null;
+    let path = "", pen = "M";
     line.values.forEach((value, i) => {
-      if (value === null) { start = null; return; }
-      path += `${start === null ? "M" : "L"}${x(i).toFixed(1)} ${y(value).toFixed(1)}`;
-      start ??= i;
+      if (value !== null) path += `${pen}${x(i).toFixed(1)} ${y(value).toFixed(1)}${pen === "M" ? "h0" : ""}`; // h0: a dot
+      pen = value === null ? "M" : "L";
     });
-    if (lines.length === 1 && known.length === line.values.length) {
-      plot.append(svg("path", { d: `${path}L${box.right} ${box.bottom}L${box.left} ${box.bottom}Z` }, `wash ${line.color}`));
-    }
     plot.append(svg("path", { d: path }, `stroke ${line.color}`));
   }
 
-  // Legend, for two lines or more
-  const legend = figure.querySelector(".legend");
-  legend.replaceChildren(...(lines.length > 1 ? lines.map((l) => el("span", `key ${l.color}`, l.name)) : []));
+  figure.querySelector(".legend").replaceChildren(...lines.map((l) => el("span", `key ${l.color}`, l.name)));
 
   // Table
   const table = el("table"), head = table.createTHead().insertRow();
@@ -193,10 +187,10 @@ async function refresh() {
   count.textContent = data.open_alerts;
   count.hidden = !data.open_alerts;
   const state = document.querySelector(".state");
-  const word = !data.running ? "off" : data.error ? "off" : data.capturing.length ? "on" : "paused";
+  const word = !data.running ? "off" : data.capturing.length ? "on" : data.error ? "off" : "paused";
   state.dataset.state = word;
-  state.textContent = !data.running ? "Agent is not running" : data.error ? "Not capturing"
-    : word === "on" ? `Capturing on ${data.capturing.join(", ")}` : "Capture paused";
+  state.textContent = !data.running ? "Agent is not running" : word === "on" ? `Capturing on ${data.capturing.join(", ")}`
+    : word === "off" ? "Not capturing" : "Capture paused";
   const error = document.querySelector("[data-error]");
   error.textContent = data.error;
   error.hidden = !data.error;

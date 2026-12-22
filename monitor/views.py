@@ -4,17 +4,22 @@ import time
 from datetime import timedelta
 from functools import wraps
 from itertools import chain
+from threading import BoundedSemaphore
 
 from django.contrib import messages
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
+from django.db import IntegrityError, transaction
 from django.db.models import Avg, Count, F, Max, Min, Q, Sum
 from django.db.models.functions import Least
 from django.http import Http404, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
 from django.views.decorators.http import require_POST, require_safe
+
+from netcreep import __version__
 
 from .alerts import channels, notify
 from .forms import AlertForm, BlockForm, ConfigForm, DeviceForm, PacketFilter, RuleForm
@@ -66,7 +71,13 @@ def chosen_range(request):
 
 
 def device_names():
-    return {d.ip: str(d) for d in Device.objects.exclude(ip=None).order_by("last_seen")}
+    """What to call an address. When several devices use it: the one seen last, but while the one you named or know is
+    around, nobody else gets to put a name on its traffic."""
+    found = Device.objects.exclude(ip=None)
+    return {
+        d.ip: str(d)
+        for d in sorted(found, key=lambda d: (d.online and d.name != "", d.online and d.known, d.last_seen))
+    }
 
 
 def share(rows, field):
@@ -190,7 +201,7 @@ def top_tables(span):
         "sources": top(stored, "source"),
         "destinations": top(stored, "destination"),
         "ports": top(ports, "port", "protocol"),
-        "oldest": Packet.objects.order_by("id").values_list("time", flat=True).first(),
+        "oldest": Packet.objects.aggregate(time=Min("time"))["time"],
         "stored": stored.count(),
     }
 
@@ -201,7 +212,7 @@ def sites(request):
     found = Site.objects.filter(name__contains=text) if text else Site.objects.all()
     rows = (
         found.values("name")
-        .annotate(total=Sum("count"), clients=Count("client", distinct=True), last=Max("last_seen"))
+        .annotate(total=Sum("count"), clients=Count("id"), last=Max("last_seen"))
         .order_by("-total", "name")
     )
     page = Paginator(rows, 50).get_page(request.GET.get("page"))
@@ -231,23 +242,50 @@ class Echo:
         return value
 
 
+exports = BoundedSemaphore(2)
+
+
+class Export:
+    """A file on its way out. It holds a server thread until the browser has taken all of it, and there are few threads,
+    so no more than two at a time."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def close(self):
+        exports.release()
+
+
+def in_turns(rows, *fields):
+    """Reads in short turns: SQLite cannot tidy up its log during a long one, however slow the browser."""
+    last = None
+    while turn := list((rows.filter(id__lt=last) if last else rows).values_list("id", *fields)[:2000]):
+        yield from (row[1:] for row in turn)
+        last = turn[-1][0]
+
+
 @require_safe
 def export_packets(request, kind):
     form, rows = filtered_packets(request)
     if not form.is_valid():
         raise Http404
     fields = ["time", "protocol", "source", "source_port", "destination", "destination_port", "size"]
-    rows = rows.values_list(*fields).iterator(chunk_size=2000)
-    rows = ((row[0].isoformat(), *row[1:]) for row in rows)
+    rows = ((row[0].isoformat(), *row[1:]) for row in in_turns(rows, *fields))
     if kind == "csv":
         lines, content_type = map(csv.writer(Echo()).writerow, chain([fields], rows)), "text/csv"
     elif kind == "json":
         lines, content_type = json_lines(fields, rows), "application/json"
     else:
         raise Http404
+    if not exports.acquire(blocking=False):
+        messages.error(request, "Two exports are still running. Try again when one of them has finished.")
+        return redirect(f"{reverse('packets')}?{request.GET.urlencode()}")
     name = f"packets-{timezone.now():%Y%m%d-%H%M%S}.{kind}"
     return StreamingHttpResponse(
-        lines, content_type=content_type, headers={"Content-Disposition": f'attachment; filename="{name}"'}
+        Export(lines), content_type=content_type, headers={"Content-Disposition": f'attachment; filename="{name}"'}
     )
 
 
@@ -274,15 +312,22 @@ def alerts(request):
 def alert_action(request, pk):
     alert = get_object_or_404(Alert, pk=pk)
     form = AlertForm(request.POST, instance=alert)
-    status = request.POST.get("status")
+    before, status = alert.status, request.POST.get("status")
+    back = redirect(f"{reverse('alerts')}?status={before}")
     if status not in Alert.Status.values or not form.is_valid():
         messages.error(request, "That could not be saved.")
-        return redirect("alerts")
-    alert.status = status
-    alert.handled_by, alert.handled_at = request.user.get_username(), timezone.now()
-    alert.save(update_fields=["status", "notes", "handled_by", "handled_at"])
-    messages.success(request, f"{alert.get_status_display()}: {alert.title}")
-    return redirect("alerts")
+        return back
+    if status != before:
+        alert.status = status
+        alert.handled_by, alert.handled_at = request.user.get_username(), timezone.now()
+    try:
+        with transaction.atomic():
+            alert.save(update_fields=["status", "notes", "handled_by", "handled_at"])
+    except IntegrityError:  # one_active_alert
+        messages.error(request, "The same thing has happened again since, so there already is an alert for it.")
+        return back
+    messages.success(request, f"{alert.get_status_display() if status != before else 'Note saved'}: {alert.title}")
+    return back
 
 
 @staff_only
@@ -296,7 +341,8 @@ def resolve_all(request):
 
 @require_safe
 def system(request):
-    return render(request, "system.html", {"range": chosen_range(request), "ranges": RANGES})
+    context = {"range": chosen_range(request), "ranges": RANGES, "version": __version__}
+    return render(request, "system.html", context)
 
 
 def settings_page(request):
@@ -407,7 +453,8 @@ def by_slot(rows, slots, field):
 
 @require_safe
 def charts(request):
-    """Evenly spaced points for the chosen range. Network figures are bytes per second."""
+    """Evenly spaced points for the chosen range. Network figures are bytes per second. No value means that nothing
+    was recorded then, which is not the same as no traffic."""
     span, step = RANGES[chosen_range(request)]
     end = int(time.time() // 60) - 1  # the last minute that is complete
     slots = range((end - span) // step + 1, end // step + 1)
@@ -417,14 +464,19 @@ def charts(request):
     def slotted(model, **where):
         return model.objects.filter(**covered, **where).annotate(slot=F("minute") / step).values("slot")
 
+    recorded = {
+        slot for model in (Traffic, SystemStat) for slot in slotted(model).values_list("slot", flat=True).distinct()
+    }
+
     def rate(rows, field):
         totals = by_slot(rows.annotate(total=Sum(field)), slots, "total")
         # The newest slot is still filling up: divide by the part of it that has passed.
         seconds = [60 * (min((slot + 1) * step - 1, end) - slot * step + 1) for slot in slots]
-        return [(total or 0) / s for total, s in zip(totals, seconds, strict=True)]
+        parts = zip(slots, totals, seconds, strict=True)
+        return [(total or 0) / s if slot in recorded else None for slot, total, s in parts]
 
     if pk := request.GET.get("device"):
-        rows = slotted(DeviceTraffic, device_id=int(pk) if pk.isdigit() else 0)
+        rows = slotted(DeviceTraffic, device_id=int(pk) if pk.isdecimal() and len(pk) < 19 else 0)
         return JsonResponse(data | {"down": rate(rows, "bytes_in"), "up": rate(rows, "bytes_out")})
 
     for field in ("cpu", "memory", "disk", "download", "upload"):

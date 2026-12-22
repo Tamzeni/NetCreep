@@ -60,9 +60,11 @@ def _parse(raw, when, size, link):
     elif link == "CookedLinuxV2":
         source_mac = _mac(raw[12:18]) if raw[11] == 6 else ""
         kind, at = _u16(raw, 0), 20
-    else:  # loopback has 4 bytes in front, tunnels have none
-        at = 4 if link == "Loopback" else 0
+    elif link in ("Loopback", "LoopbackOpenBSD", "IP", "IPv6", "IPv46"):
+        at = 4 if link.startswith("Loopback") else 0  # tunnels have nothing in front
         kind = {4: 0x0800, 6: 0x86DD}.get(raw[at] >> 4)
+    else:
+        return None
     while kind in (0x8100, 0x88A8):  # VLAN tags
         kind, at = _u16(raw, at + 2), at + 4
 

@@ -17,4 +17,5 @@
 <section class="panel">{% include "parts/chart.html" with unit="percent" lines="cpu:CPU,memory:Memory,disk:Disk" title="Load" %}</section>
 <section class="panel">{% include "parts/chart.html" with unit="rate" lines="download:Download,upload:Upload" title="Network speed" %}</section>
 {% endwith %}
+<p class="small muted">NetCreep {{ version }}</p>
 {% endblock %}

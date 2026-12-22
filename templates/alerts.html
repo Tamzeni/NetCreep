@@ -27,6 +27,7 @@
     <form method="post" action="{% url 'alert_action' alert.pk %}">
       {% csrf_token %}
       <input type="text" name="notes" value="{{ alert.notes }}" maxlength="2000" placeholder="Note" aria-label="Note on {{ alert.title }}">
+      <button name="status" value="{{ alert.status }}">Save note</button>{# first, so that Enter saves and nothing else #}
       {% if alert.status == "open" %}<button name="status" value="seen">Acknowledge</button>{% endif %}
       {% if alert.status != "resolved" %}<button name="status" value="resolved">Resolve</button>{% endif %}
       {% if alert.status == "open" or alert.status == "seen" %}<button name="status" value="muted" title="Never tell me about this again">Mute</button>{% endif %}

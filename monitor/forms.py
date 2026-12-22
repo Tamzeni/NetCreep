@@ -87,6 +87,7 @@ class ConfigForm(forms.ModelForm):
         help_texts = {
             "bpf": "tcpdump syntax, for example: not port 22. Empty captures everything.",
             "max_packets": "The oldest go first. Charts keep their totals.",
+            "keep_days": "Totals by protocol stay for two months, to compare one with the other.",
         }
 
     def __init__(self, *args, **kwargs):

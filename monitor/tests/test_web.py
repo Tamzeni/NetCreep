@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from datetime import timedelta
 from io import StringIO
 from pathlib import Path
 from unittest import mock
@@ -17,9 +18,21 @@ from django.test import SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from monitor.models import AgentStatus, Alert, BlockEntry, Config, Device, Packet, Rule, Site
+from monitor.models import (
+    AgentStatus,
+    Alert,
+    BlockEntry,
+    Config,
+    Device,
+    Packet,
+    Rule,
+    Site,
+    SystemStat,
+    Traffic,
+)  # fmt: skip
 from monitor.templatetags.netcreep import amount, short
 from monitor.urls import urlpatterns
+from monitor.views import device_names
 
 PAGES = ["dashboard", "devices", "traffic", "sites", "packets", "alerts", "system", "settings", "live", "charts"]
 CHANGES = {
@@ -98,6 +111,24 @@ class DemoTest(Web):
         # Every slot holds minutes of the same kind, so the unfinished newest one must not dip.
         self.assertGreater(day["memory"][-1], 50)
 
+    def test_a_chart_tells_no_record_from_no_traffic(self):
+        Traffic.objects.all().delete()
+        data = json.loads(self.text("charts", query="?range=1h"))
+        self.assertEqual(set(data["tcp"]), {0}, "the agent was running and saw none")
+        SystemStat.objects.all().delete()
+        for query in ("?range=1h", "?range=1h&device=2", "?device=%C2%B2", f"?device={'9' * 30}"):
+            data = json.loads(self.text("charts", query=query))
+            self.assertEqual({v for key in data.keys() - {"times", "step"} for v in data[key]}, {None}, query)
+
+    def test_a_stranger_does_not_put_a_name_on_your_device(self):
+        now = timezone.now()
+        mine = Device.objects.create(mac="1", ip="10.0.0.9", name="Mine", first_seen=now, last_seen=now)
+        other = {"ip": "10.0.0.9", "hostname": "printer", "first_seen": now, "last_seen": now + timedelta(seconds=5)}
+        Device.objects.create(mac="2", **other)
+        self.assertEqual(device_names()["10.0.0.9"], "Mine")
+        Device.objects.filter(pk=mine.pk).update(last_seen=now - timedelta(days=9))
+        self.assertEqual(device_names()["10.0.0.9"], "printer", "the address was handed on")
+
     def test_live(self):
         data = json.loads(self.text("live"))
         self.assertTrue(data["running"])
@@ -149,6 +180,17 @@ class DemoTest(Web):
         rows = json.loads(self.client.get(reverse("export_packets", args=["json"]) + url).getvalue())
         self.assertEqual((len(rows), rows[0]["protocol"]), (count, "ICMP"))
         self.text("export_packets", "csv", query="?port=x", status=404)
+        total = json.loads(self.client.get(reverse("export_packets", args=["json"])).getvalue())
+        self.assertEqual(len(total), Packet.objects.count(), "more than one turn")
+
+    def test_unread_exports_do_not_use_up_the_server(self):
+        url = reverse("export_packets", args=["csv"])
+        self.client.head(url).close()
+        waiting = [self.client.get(url) for _ in range(2)]
+        self.assertRedirects(self.client.get(url + "?port=53"), reverse("packets") + "?port=53")
+        for response in waiting:
+            response.close()
+        self.assertTrue(self.client.get(url).getvalue())
 
     def test_site_search(self):
         text = self.text("sites", query="?q=TRACKER")
@@ -180,9 +222,30 @@ class DemoTest(Web):
         self.client.post(reverse("alert_action", args=[alert.pk]), {"status": "nonsense"})
         alert.refresh_from_db()
         self.assertEqual(alert.status, "seen")
+        self.client.post(reverse("alert_action", args=[alert.pk]), {"status": "muted"})
+        Alert.objects.filter(pk=alert.pk).update(handled_by="somebody")
+        page = self.text("alerts", query="?status=muted")
+        first = re.search(r'<button name="status" value="(\w+)">Save note', page)  # the one that Enter presses
+        self.assertEqual(first and page.index("<button name") == first.start() and first[1], "muted")
+        self.client.post(reverse("alert_action", args=[alert.pk]), {"status": "muted", "notes": "Just the printer"})
+        alert.refresh_from_db()
+        self.assertEqual((alert.status, alert.notes, alert.handled_by), ("muted", "Just the printer", "somebody"))
         self.client.post(reverse("resolve_all"))
         self.assertFalse(Alert.objects.filter(status="open").exists())
         self.assertIn("Nothing needs your attention", self.text("alerts"))
+
+    def test_one_alert_for_one_problem(self):
+        now = timezone.now()
+        old = Alert.objects.create(
+            key="x", kind="scan", severity="low", title="x", status="resolved", first_seen=now, last_seen=now
+        )
+        new = Alert.objects.create(key="x", kind="scan", severity="low", title="x", first_seen=now, last_seen=now)
+        url = reverse("alert_action", args=[old.pk])
+        self.assertContains(self.client.post(url, {"status": "open"}, follow=True), "already is an alert")
+        self.assertEqual(Alert.objects.filter(key="x").exclude(status="resolved").get(), new)
+        new.delete()
+        self.client.post(url, {"status": "open"})
+        self.assertEqual(Alert.objects.get(key="x").status, "open")
 
     def test_device_name_and_forget(self):
         device = Device.objects.get(ip="192.168.1.77")

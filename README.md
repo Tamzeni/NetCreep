@@ -12,7 +12,7 @@ nothing anywhere unless you set up notifications.
 
 - **Devices** - every device it hears, with its maker, the name it gives itself, a name you give it, first and
   last seen, and its traffic over time. A device it has not met before raises an alert, except in the first
-  hour, when everything it meets counts as known.
+  hour of capturing, when everything it meets counts as known.
 - **Traffic** - speed by protocol over an hour, a day, a week or a month, compared with the time before, and the
   biggest senders, receivers and ports.
 - **Sites** - which site names each device asked for, read from DNS questions, the start of TLS connections and
@@ -97,7 +97,8 @@ History older than the days you keep (30 at first) is removed again when the age
 ## Settings
 
 Capture, thresholds, the blocklist and how much to keep are on the Settings page. The rest is optional and goes in
-`.env`; [.env.example](.env.example) lists all of it. Restart both processes after changing it.
+`.env`; [.env.example](.env.example) lists all of it. Restart both processes after changing it; with Docker, run
+`docker compose up --detach` again.
 
 **Accounts.** Everybody needs one. An ordinary account can look; a staff account can change things; a superuser can
 also manage accounts, under Users.
@@ -124,7 +125,8 @@ meet only in the database. Frames are read by hand-written parsing that treats e
 nothing from other servers.
 
 Addresses and names on a network are easy to make up, so what they can add is limited: at most 100 new devices, 1000
-new sites and 20 new alerts are recorded one by one in a minute, and one alert sums up the rest. When packets come
+new sites and 20 new alerts of each kind are recorded one by one in a minute, and one alert says so when there were
+more. When packets come
 faster than the machine can follow, the dashboard says how many were missed.
 
 Built with [Django](https://www.djangoproject.com), [Scapy](https://scapy.net),

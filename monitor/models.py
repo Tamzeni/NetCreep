@@ -2,6 +2,7 @@ import time
 
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
+from django.db.models import Q
 from django.utils import timezone
 
 
@@ -81,7 +82,13 @@ class Site(models.Model):
     last_seen = models.DateTimeField(db_index=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["client", "name"], name="one_site_row")]
+        constraints = [
+            # An address moves from one device to the next, so the device is part of it.
+            models.UniqueConstraint(fields=["client", "device", "name"], name="one_site_row"),
+            models.UniqueConstraint(
+                fields=["client", "name"], condition=Q(device=None), name="one_deviceless_site_row"
+            ),
+        ]
 
 
 class SystemStat(models.Model):
@@ -155,6 +162,9 @@ class Alert(models.Model):
 
     class Meta:
         ordering = ["-last_seen"]
+        constraints = [
+            models.UniqueConstraint(fields=["key"], condition=~Q(status="resolved"), name="one_active_alert"),
+        ]
 
 
 class Singleton(models.Model):
@@ -183,6 +193,7 @@ class AgentStatus(Singleton):
     """What the agent reports back."""
 
     heartbeat = models.FloatField(default=0)
+    live_since = models.DateTimeField(null=True)  # the first packet ever captured here, not imported
     capturing = models.JSONField(default=list)
     available = models.JSONField(default=list)
     error = models.TextField(blank=True)

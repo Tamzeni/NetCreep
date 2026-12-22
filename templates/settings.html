@@ -44,7 +44,7 @@
   <section class="panel">
     <h2>Blocklist</h2>
     <p>You get an alert when a device here contacts one of these. NetCreep watches; it does not cut the connection.</p>
-    <form method="post" class="fields">
+    <form method="post" class="fields" enctype="multipart/form-data">{# or every line break would count six times #}
       {% csrf_token %}<input type="hidden" name="form" value="block">
       {{ forms.block.as_div }}
       <div><button class="primary">Add to blocklist</button></div>
@@ -63,7 +63,7 @@
     <h2>Notifications</h2>
     {% if channels %}<p>Alerts go to: {{ channels|join:" and " }}.</p>
     <form method="post" action="{% url 'test_notification' %}">{% csrf_token %}<button>Send a test</button></form>
-    {% else %}<p>Not set up. Add a webhook (Slack, Mattermost or Discord) or an email address to <code>.env</code>, then restart NetCreep and the agent. <code>.env.example</code> lists the settings.</p>{% endif %}
+    {% else %}<p>Not set up. Add a webhook (Slack, Mattermost or Discord) or an email address to <code>.env</code>, then restart NetCreep and the agent (with Docker: <code>docker compose up --detach</code>). <code>.env.example</code> lists the settings.</p>{% endif %}
   </section>
 </div>
 {% endblock %}

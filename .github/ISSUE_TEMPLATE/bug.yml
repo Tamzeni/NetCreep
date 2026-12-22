@@ -26,4 +26,5 @@ body:
     id: env
     attributes:
       label: NetCreep version, operating system and Python version
+      description: The version is at the bottom of the System page.
       placeholder: NetCreep 1.0.0, Ubuntu 26.04, Python 3.14

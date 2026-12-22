@@ -58,6 +58,8 @@ class ParseTest(SimpleTestCase):
         ip = bytes(IP(src=LAPTOP_IP, dst=REMOTE) / UDP(sport=1, dport=2))
         self.assertEqual(parse(ip, 0, link="IP").destination_port, 2)
         self.assertEqual(parse(b"\x02\0\0\0" + ip, 0, link="Loopback").destination_port, 2)
+        self.assertEqual(parse(b"\0\0\0\x02" + ip, 0, link="LoopbackOpenBSD").destination_port, 2)
+        self.assertIsNone(parse(ip, 0, link=""), "a kind of link it does not know, Wi-Fi for one")
         mac = bytes.fromhex(LAPTOP.replace(":", ""))
         for link, head in (
             ("CookedLinux", CookedLinux(src=mac, lladdrlen=6, proto=0x800)),

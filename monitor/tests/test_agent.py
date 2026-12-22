@@ -1,3 +1,8 @@
+import os
+import queue
+import struct
+import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import Future
@@ -8,10 +13,12 @@ from pathlib import Path
 from threading import BoundedSemaphore
 from unittest import mock
 
+import psutil
 from django.apps import apps
+from django.conf import settings
 from django.core import mail
 from django.core.management import CommandError, call_command
-from django.test import TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.utils import timezone
 from scapy.layers.dhcp import BOOTP, DHCP
 from scapy.layers.dns import DNS, DNSQR, DNSRR
@@ -21,7 +28,7 @@ from scapy.utils import wrpcap, wrpcapng
 
 from monitor import agent as agent_module
 from monitor import alerts
-from monitor.agent import Agent, Capture
+from monitor.agent import Agent, Capture, moment
 from monitor.detect import Finding
 from monitor.models import (
     AgentStatus,
@@ -40,6 +47,7 @@ from monitor.parse import parse
 
 from .frames import LAPTOP, LAPTOP_IP, REMOTE, arp, tcp, udp
 
+STRANGER = "02:00:00:00:00:99"
 FINDING = Finding("scan", "scan:x", "high", "A scan", "Details")
 
 
@@ -76,14 +84,63 @@ class StoreTest(TestCase):
         self.agent.store(self.records(tcp(source=REMOTE, destination=LAPTOP_IP)))
         self.assertFalse(Device.objects.exists())
 
+    def capture(self, *frames):
+        """Stores frames the way the running agent does."""
+        for record in self.records(*frames):
+            self.agent.queue.put(record)
+        self.agent.store_waiting()
+
     def test_new_device_alert_comes_after_the_first_hour(self):
-        self.agent.store(self.records(tcp()))
+        self.capture(tcp())
         self.assertTrue(Device.objects.get().known)
         self.assertFalse(Alert.objects.exists())
-        Device.objects.update(mac="02:00:00:00:00:99", first_seen=timezone.now() - timedelta(hours=2))
-        self.agent.store(self.records(tcp()))
-        self.assertFalse(Device.objects.get(mac=LAPTOP).known)
+        self.now += 7200
+        self.agent = Agent()  # a restart does not begin a new first hour
+        self.capture(arp("192.168.1.99", STRANGER))
+        self.assertFalse(Device.objects.get(mac=STRANGER).known)
         self.assertEqual(Alert.objects.get().kind, "device")
+
+    def test_an_import_does_not_use_up_the_first_hour(self):
+        now, self.now = self.now, self.now - 60 * 86400
+        self.agent.store(self.records(tcp()))
+        self.now = now
+        self.capture(arp("192.168.1.99", STRANGER))
+        self.assertTrue(Device.objects.get(mac=STRANGER).known)
+        self.assertFalse(Alert.objects.exists())
+        self.now -= 60 * 86400
+        self.agent.store(self.records(arp("192.168.1.98", "02:00:00:00:00:98")))
+        self.assertFalse(Device.objects.get(mac="02:00:00:00:00:98").known, "a stranger in an old file")
+
+    def test_an_old_file_does_not_turn_back_the_clock(self):
+        BlockEntry.objects.create(value="example.org")
+        self.agent.reload_blocklist()
+        question = DNS(qd=DNSQR(qname="mail.example.org"))
+        self.agent.store(self.records(udp(question)))
+        new = moment(self.now)
+        self.now -= 60 * 86400
+        self.agent.store(self.records(udp(question), tcp(source="192.168.1.55")))
+        for row in (Site.objects.get(), Alert.objects.get(), Device.objects.get()):
+            self.assertEqual((row.first_seen, row.last_seen), (moment(self.now), new), row)
+        self.assertEqual((Site.objects.get().count, Alert.objects.get().count), (2, 2))
+        self.assertEqual(Device.objects.get().ip, LAPTOP_IP)
+
+    def test_a_site_belongs_to_the_device_that_asked(self):
+        def ask(mac):
+            frame = Ether(udp(DNS(qd=DNSQR(qname="mail.example.org"))))
+            frame.src = mac
+            return bytes(frame)
+
+        self.agent.store(self.records(ask(LAPTOP)))
+        self.agent.store(self.records(ask(STRANGER), ask(STRANGER)))  # it was handed the same address
+        self.assertEqual({s.device.mac: s.count for s in Site.objects.all()}, {LAPTOP: 1, STRANGER: 2})
+
+    def test_noise_does_not_hide_another_kind_of_alert(self):
+        self.capture(tcp())
+        self.now += 7200
+        self.agent.store(self.records(*(arp(f"10.0.0.{n}", f"02:00:00:00:01:{n:02x}") for n in range(1, 60))))
+        self.agent.store(self.records(arp("192.168.1.1", LAPTOP), arp("192.168.1.1", STRANGER)))
+        self.assertTrue(Alert.objects.filter(kind="arp").exists())
+        self.assertEqual(Alert.objects.get(kind="flood").title, "Too much at once: new device")
 
     def test_a_name_given_by_the_owner_is_kept(self):
         self.agent.store(self.records(tcp()))
@@ -132,14 +189,15 @@ class StoreTest(TestCase):
         self.assertEqual(Device.objects.get(mac=LAPTOP).hostname, "")
 
     def test_made_up_addresses_and_names_do_not_fill_the_database(self):
-        self.agent.store(self.records(tcp()))
-        Device.objects.update(first_seen=timezone.now() - timedelta(days=1))
+        self.capture(tcp())
+        self.agent.live_since -= timedelta(days=1)
         with mock.patch.multiple(agent_module, NEW_DEVICES=30, NEW_SITES=40):
             self.agent.store(self.records(*(arp(f"10.0.{n}.1", f"02:00:00:00:01:{n:02x}") for n in range(200))))
             self.agent.store(self.records(*(udp(DNS(qd=DNSQR(qname=f"n{n}.example.org"))) for n in range(200))))
         self.assertEqual((Device.objects.count(), Site.objects.count()), (30, 40))
         self.assertEqual(Alert.objects.filter(kind="device").count(), alerts.MAX_NEW)
-        self.assertEqual(Alert.objects.filter(kind="flood").count(), 1)
+        floods = Alert.objects.filter(kind="flood").values_list("key", flat=True)
+        self.assertEqual(set(floods), {"flood:new device", "flood:new site"})
         self.agent.store(self.records(tcp()))
         self.assertGreater(Device.objects.get(mac=LAPTOP).bytes_out, len(tcp()), "known devices still count")
 
@@ -155,6 +213,16 @@ class StoreTest(TestCase):
                 self.assertRaises(OSError, self.agent.store_waiting)
             self.agent.store_waiting()
         self.assertEqual(self.agent.batch, [])
+
+    def test_a_second_try_loses_nothing(self):
+        self.capture(arp(mac=LAPTOP))
+        self.agent.hostnames[STRANGER] = "stranger"
+        self.agent.queue.put(parse(arp(mac=STRANGER), self.now))
+        with mock.patch.object(agent_module, "raise_alert", side_effect=OSError("full")):
+            self.assertRaises(OSError, self.agent.store_waiting)
+        self.agent.store_waiting()
+        self.assertEqual((Packet.objects.count(), Alert.objects.get().kind), (2, "arp"))
+        self.assertEqual(Device.objects.get(mac=STRANGER).hostname, "stranger")
 
     def read(self, write, *packets):
         with tempfile.TemporaryDirectory() as folder, mock.patch("pathlib.Path.exists", return_value=True):
@@ -179,6 +247,33 @@ class StoreTest(TestCase):
         out = self.read(wrpcap, CookedLinux(src=bytes.fromhex(LAPTOP.replace(":", "")), lladdrlen=6) / Raw(inside))
         self.assertIn("Imported 1 of 1", out)
         self.assertEqual(Device.objects.get().mac, LAPTOP)
+
+    def test_import_of_a_damaged_file(self):
+        good, bad = Ether(tcp()), Ether(tcp())
+        good.time, bad.time = 1_700_000_000, 9e12
+        self.assertIn("Imported 2 of 3", self.read(wrpcapng, good, bad, good))
+
+    def test_import_of_a_file_in_two_sections(self):
+        def section(resolution, ticks):
+            def block(kind, body):
+                size = struct.pack("<I", len(body) + 12)
+                return struct.pack("<I", kind) + size + body + size
+
+            raw = tcp()
+            return (
+                block(0x0A0D0D0A, struct.pack("<IHHq", 0x1A2B3C4D, 1, 0, -1))
+                + block(1, struct.pack("<HHIHHB3xHH", 1, 0, 0, 9, 1, resolution, 0, 0))
+                + block(
+                    6,
+                    struct.pack("<IIIII", 0, ticks >> 32, ticks & 0xFFFFFFFF, len(raw), len(raw))
+                    + raw
+                    + b"\0" * (-len(raw) % 4),
+                )
+            )
+
+        data = section(6, 1_700_000_000 * 10**6) + section(9, 1_700_000_001 * 10**9)
+        self.assertIn("Imported 2 of 2", self.read(lambda path, _: Path(path).write_bytes(data)))
+        self.assertEqual({p.time.timestamp() for p in Packet.objects.all()}, {1_700_000_000, 1_700_000_001})
 
     def test_unreadable_capture_file(self):
         with mock.patch("pathlib.Path.exists", return_value=True), self.assertRaises(CommandError):
@@ -244,8 +339,10 @@ class MinuteTest(TestCase):
 
     def test_prune(self):
         now, old = timezone.now(), timezone.now() - timedelta(days=40)
-        fields = {"protocol": "TCP", "source": LAPTOP_IP, "destination": REMOTE, "size": 1}
-        Packet.objects.bulk_create([Packet(time=old, **fields)] + [Packet(time=now, **fields) for _ in range(8)])
+        packet = {"protocol": "TCP", "source": LAPTOP_IP, "destination": REMOTE, "size": 1}
+        Packet.objects.bulk_create([Packet(time=old, **packet)] + [Packet(time=now, **packet) for _ in range(8)])
+        for days in (50, 70):
+            Traffic.objects.create(minute=self.minute - days * 1440, protocol="TCP")
         self.history([0, 60 * 24 * 40])
         for status, when in (("resolved", old), ("open", old), ("resolved", now)):
             Alert.objects.create(
@@ -258,12 +355,53 @@ class MinuteTest(TestCase):
         self.assertEqual(set(Device.objects.values_list("mac", flat=True)), {"1", "2", "3"})
         self.assertEqual(Packet.objects.count(), 5)
         self.assertFalse(Packet.objects.filter(time=old).exists())
+        self.assertEqual(Traffic.objects.count(), 1, "enough to compare a month with the one before")
+        Packet.objects.create(time=now - timedelta(days=1), **packet)
+        self.agent.prune()
+        self.assertFalse(Packet.objects.filter(time__lt=now).exists(), "imported last, but the oldest")
         self.assertEqual(SystemStat.objects.count(), 1)
         self.assertEqual(Alert.objects.count(), 2)
         with mock.patch.multiple(agent_module, MAX_ALERTS=1, MAX_DEVICES=1):
             self.agent.prune()
         self.assertEqual(Alert.objects.get().last_seen, now)
         self.assertEqual(set(Device.objects.values_list("mac", flat=True)), {"1", "2"}, "the named one never goes")
+
+    def test_pruning_a_table_far_over_its_limit(self):
+        now = timezone.now()
+        Site.objects.bulk_create(Site(client=REMOTE, name=str(n), first_seen=now, last_seen=now) for n in range(33_000))
+        with mock.patch.object(agent_module, "MAX_SITES", 10):
+            self.agent.prune()
+        self.assertEqual(Site.objects.count(), 10)
+
+    def test_made_up_devices_lose_their_history_first(self):
+        now = timezone.now()
+        mine, theirs = (
+            Device.objects.create(mac=str(known), known=known, first_seen=now, last_seen=now) for known in (True, False)
+        )
+        for device in (mine, theirs):
+            DeviceTraffic.objects.bulk_create(
+                DeviceTraffic(device=device, minute=self.minute - n) for n in range(0, 4320, 60)
+            )
+        with mock.patch.object(agent_module, "MAX_DEVICE_MINUTES", 100):
+            self.agent.prune()
+        self.assertEqual((mine.devicetraffic_set.count(), theirs.devicetraffic_set.count()), (72, 25))
+        with mock.patch.object(agent_module, "MAX_DEVICE_MINUTES", 80):
+            self.agent.prune()
+        self.assertLess(mine.devicetraffic_set.count(), 72)
+
+    def test_an_interface_that_is_gone(self):
+        here = next(iter(psutil.net_if_stats()))
+        with mock.patch.multiple(Capture, start=mock.DEFAULT, stop=mock.DEFAULT, is_alive=lambda self: True):
+            for chosen, capturing in (([here, "usb7"], [here]), (["usb7"], [])):
+                Config.objects.update(interfaces=chosen)
+                self.agent.follow_config()
+                self.agent.report(1)
+                status = AgentStatus.load()
+                self.assertEqual((status.capturing, status.error), (capturing, "usb7 is not connected."))
+            Config.objects.update(paused=True)
+            self.agent.follow_config()
+            self.agent.report(1)
+            self.assertEqual(AgentStatus.load().error, "")
 
     def test_a_round_of_the_agent(self):
         capture = mock.patch.multiple(Capture, start=mock.DEFAULT, stop=mock.DEFAULT, is_alive=lambda self: True)
@@ -287,6 +425,53 @@ class MinuteTest(TestCase):
         for error in (PermissionError(1, "Operation not permitted"), Exception("Permission denied: open /dev/bpf")):
             self.assertIn("sudo", Capture.explain(error))
         self.assertEqual(Capture.explain(OSError("No such device")), "No such device")
+
+
+class ProcessTest(SimpleTestCase):
+    """What only shows in a process of its own, because the tests import more of Scapy than the agent does."""
+
+    def test_the_agent_finds_all_of_scapy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            wrpcap(f"{folder}/sample.pcap", [Ether(tcp())])
+            (home := Path(folder, "home")).mkdir()
+            env = os.environ | {"HOME": str(home), "NETCREEP_DATA_DIR": f"{folder}/data"}
+            env.pop("XDG_CACHE_HOME", None), env.pop("XDG_CONFIG_HOME", None)
+
+            def manage(*args):
+                command = [sys.executable, "manage.py", *args]
+                run = subprocess.run(command, cwd=settings.BASE_DIR, env=env, capture_output=True, text=True)  # noqa: S603
+                self.assertEqual(run.returncode, 0, run.stderr)
+                return run.stdout
+
+            manage("migrate", "-v", "0")
+            self.assertIn("Imported 1 of 1", manage("agent", "--read", f"{folder}/sample.pcap"))
+            code = "from monitor.agent import conf; print(bool(conf.L2listen and conf.ifaces and conf.route))"
+            self.assertIn("True", manage("shell", "-v", "0", "-c", code))
+            self.assertEqual(
+                list(home.iterdir()), [], "nothing is left in the home folder, which may be another user's"
+            )
+
+    def test_a_full_read_buffer_on_macos(self):
+        """Scapy takes the frames out of a buffer by recursion."""
+
+        def deeper(n):
+            return n and deeper(n - 1)
+
+        self.assertEqual(deeper(2_500), 0)
+
+
+class CaptureTest(SimpleTestCase):
+    def test_failing_reads_do_not_spin(self):
+        """Scapy hides them on macOS and says that the socket is ready."""
+        sock = mock.Mock(**{"recv_raw.return_value": (None, None, None), "get_stats.return_value": (0, 0)})
+        sock.select.return_value = [sock]
+        with mock.patch.object(agent_module.conf, "L2listen", return_value=sock):
+            capture = Capture(["en7"], "", queue.Queue())
+            capture.start()
+            time.sleep(0.3)
+            capture.stop()
+        self.assertEqual(capture.error, "")
+        self.assertLess(sock.recv_raw.call_count, 40)
 
 
 class AlertTest(TestCase):

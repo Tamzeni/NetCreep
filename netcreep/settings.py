@@ -38,6 +38,11 @@ if may_create(DATA_DIR):
     DATA_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
 
 
+# Scapy caches in the home folder, and under sudo that is the user's: root would leave its files there. There can be
+# no folder under this name, so it does without.
+os.environ["XDG_CACHE_HOME"] = os.environ["XDG_CONFIG_HOME"] = f"{os.devnull}/none"
+
+
 def secret_key():
     if key := env("SECRET_KEY"):
         return key
@@ -140,7 +145,7 @@ SECURE_CSP = {
 }
 if env_bool("HTTPS"):
     SESSION_COOKIE_SECURE = CSRF_COOKIE_SECURE = True
-DATA_UPLOAD_MAX_MEMORY_SIZE = 10_000_000  # a long blocklist
+DATA_UPLOAD_MAX_MEMORY_SIZE = 11_000_000  # a blocklist of 10 MB and the rest of its form
 
 # Counts failed sign-ins. Failing often enough to push a count out takes longer than the count lasts.
 CACHES = {

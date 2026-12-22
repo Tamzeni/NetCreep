@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from django.test import SimpleTestCase
 
 from monitor import detect
@@ -41,11 +43,29 @@ class DetectorTest(SimpleTestCase):
         detector = Detector()
         limit, detect.MAX_TRACKED = detect.MAX_TRACKED, 10
         self.addCleanup(setattr, detect, "MAX_TRACKED", limit)
-        for n in range(50):
-            list(detector.check(syn(f"203.0.113.{n}", n)))
-        self.assertEqual(len(detector.ports), 10)
-        detector.expire(1000)
-        self.assertFalse(detector.ports or detector.hosts or detector.owners)
+        found = [f.kind for n in range(50) for f in detector.check(syn(f"203.0.113.{n}", n))]
+        self.assertEqual((len(detector.ports), set(found)), (10, {"flood"}), "bounded, and it says so")
+        self.assertEqual(list(detector.check(syn("203.0.113.99", 1, 1000))), [])
+        self.assertEqual(len(detector.ports), 1, "what is long over is forgotten")
+
+    def test_noise_does_not_blind_it(self):
+        detector = Detector()
+        noise = [
+            replace(syn("192.168.1.1", 443), source=f"10.{n >> 16}.{n >> 8 & 255}.{n & 255}")
+            for n in range(detect.MAX_TRACKED + 5)
+        ]
+        claims = [replace(claim("01"), claim=(r.source, "02:00:00:00:00:77")) for r in noise]
+        self.assertEqual(
+            {f.key for r in noise + claims for f in detector.check(r)}, {"flood:connections", "flood:address claims"}
+        )
+        found = [f.kind for p in range(detect.SCAN_PORTS) for f in detector.check(syn("203.0.113.7", p))]
+        found += [f.kind for mac in ("01", "02") for f in detector.check(claim(mac))]
+        self.assertLessEqual({"scan", "arp"}, set(found))
+
+    def test_a_long_capture_does_not_fill_it_up(self):
+        old = [syn(f"203.0.{n >> 8 & 255}.{n & 255}", 443, n * 2.0) for n in range(detect.MAX_TRACKED + 5)]
+        scan = [syn("192.168.1.9", p, 1e6) for p in range(detect.SCAN_PORTS)]
+        self.assertEqual(self.kinds(old + scan), ["scan"])
 
 
 class BlocklistTest(SimpleTestCase):
@@ -68,6 +88,8 @@ class BlocklistTest(SimpleTestCase):
         self.assertEqual(blocklist.address("198.51.100.99"), "198.51.100.0/24")
         self.assertIsNone(blocklist.address("192.168.1.1"))
         self.assertIsNone(blocklist.address("fe80::1"))
+        self.assertEqual(Blocklist(["2001:db8::/32"]).address("2001:db8:1::1"), "2001:db8::/32")
+        self.assertIsNone(Blocklist(["::/96", "0.0.0.0/8"]).address("198.51.100.1"), "the versions are kept apart")
         self.assertEqual(blocklist.domain("a.b.example.com"), "example.com")
         self.assertIsNone(blocklist.domain("notexample.com"))
         self.assertIsNone(blocklist.domain("com"))

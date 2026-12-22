@@ -28,7 +28,7 @@
       {% endwith %}
     </nav>
     <footer>
-      <div class="state" role="status" data-state="{% if not agent.running or agent.error %}off{% elif agent.capturing %}on{% else %}paused{% endif %}">{% if not agent.running %}Agent is not running{% elif agent.error %}Not capturing{% elif agent.capturing %}Capturing on {{ agent.capturing|join:", " }}{% else %}Capture paused{% endif %}</div>
+      <div class="state" role="status" data-state="{% if not agent.running %}off{% elif agent.capturing %}on{% elif agent.error %}off{% else %}paused{% endif %}">{% if not agent.running %}Agent is not running{% elif agent.capturing %}Capturing on {{ agent.capturing|join:", " }}{% elif agent.error %}Not capturing{% else %}Capture paused{% endif %}</div>
       <div class="account">
         <button class="link" type="button" data-theme-toggle>Light or dark</button>
         <a href="{% url 'password' %}">Password</a>
@@ -41,6 +41,7 @@
     <div class="notice warning" data-stopped {% if agent.running %}hidden{% endif %}>
       <p><b>The agent is not running, so nothing is being recorded.</b> Start it in the NetCreep folder:</p>
       <p><code>sudo .venv/bin/python manage.py agent</code></p>
+      <p>With Docker: <code>docker compose up --detach</code></p>
     </div>
     <div class="notice error" data-error {% if not agent.error %}hidden{% endif %}>{{ agent.error }}</div>
     {% for message in messages %}<div class="notice {{ message.tags }}" role="status">{{ message }}</div>{% endfor %}
