@@ -1,0 +1,56 @@
+# Secrets come from the gitleaks defaults; the rules below catch personal details and captured traffic.
+title = "netcreep"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "email-address"
+description = "An email address"
+regex = '''[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}'''
+keywords = ["@"]
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = [
+  '''@users\.noreply\.github\.com$''',
+  '''^(noreply|git)@github\.com$''',
+  '''@example\.(com|org)$''',
+]
+
+[[rules]]
+id = "home-folder"
+description = "A path inside somebody's home folder"
+regex = '''/(?:Users|home)/[A-Za-z][A-Za-z0-9._-]+'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''^/Users/(runner|Shared)$''', '''^/home/runner$''']
+
+[[rules]]
+id = "phone-number"
+description = "A phone number with a country code"
+regex = '''(?:^|[^\w+.])(\+[1-9]\d{0,2}[ .()-]{0,2}\d(?:[ .()-]{0,2}\d){6,12})(?:$|\D)'''
+secretGroup = 1
+
+# A hardware address identifies a real device. Use 02:00:00:... or the documentation range 00:00:5e:00:53:...
+[[rules]]
+id = "mac-address"
+description = "A real hardware (MAC) address"
+regex = '''\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = ['''(?i)^(02:00:00|00:00:5e:00:53|00:00:00:00:00|01:00:5e|33:33|ff:ff:ff:ff:ff)''']
+
+# A public address in the repo is probably captured traffic. Use the documentation ranges
+# 192.0.2.0/24, 198.51.100.0/24 and 203.0.113.0/24, or a private address.
+[[rules]]
+id = "public-ip-address"
+description = "A public IP address"
+regex = '''\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b'''
+[[rules.allowlists]]
+regexTarget = "match"
+regexes = [
+  '''^(0|10|127|22[4-9]|23\d|24\d|25[0-5])\.''',
+  '''^(192\.168|169\.254|192\.0\.2|198\.51\.100|203\.0\.113)\.''',
+  '''^172\.(1[6-9]|2\d|3[01])\.''',
+  '''^(1\.1\.1\.1|8\.8\.8\.8|9\.9\.9\.9)$''',
+]
