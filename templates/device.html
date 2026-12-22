@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}{{ device }}{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>{{ device }}</h1>
+  {% include "parts/ranges.html" %}
+</div>
+
+<dl class="tiles">
+  <div class="tile words"><dt>Address</dt><dd>{{ device.ip|default:"-" }} <small class="mono">{{ device.mac }}</small></dd></div>
+  <div class="tile words"><dt>Maker</dt><dd>{{ device.vendor|default:"Unknown" }} <small>{% if device.hostname %}Calls itself {{ device.hostname }}{% endif %}</small></dd></div>
+  <div class="tile"><dt>Received</dt><dd>{{ device.bytes_in|amount }}</dd></div>
+  <div class="tile"><dt>Sent</dt><dd>{{ device.bytes_out|amount }}</dd></div>
+  <div class="tile"><dt>Last seen</dt><dd>{% if device.online %}Online{% else %}Offline{% endif %} <small>{% if not device.online %}{{ device.last_seen|when }}{% endif %} First seen {{ device.first_seen|when }}</small></dd></div>
+</dl>
+
+<section class="panel">
+  {% url "charts" as charts_url %}
+  {% with charts_url|add:"?range="|add:range|add:"&device=" as base %}
+  {% include "parts/chart.html" with src=base|add:device_key unit="rate" lines="down:Received,up:Sent" title="Network speed" %}
+  {% endwith %}
+</section>
+
+<div class="columns">
+  <section class="panel">
+    <h2>Sites it asked for</h2>
+    {% if sites %}
+    <div class="scroll"><table>
+      <thead><tr><th>Site</th><th class="num">Times</th><th>Last</th></tr></thead>
+      <tbody>{% for site in sites %}<tr><td class="break">{{ site.name }}</td><td class="num">{{ site.count }}</td><td class="nowrap">{{ site.last_seen|when }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    {% else %}<p class="empty">None recorded.</p>{% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>Where it sends the most</h2>
+    {% if talks %}
+    <div class="scroll"><table>
+      <thead><tr><th>To</th><th>Service</th><th class="num">Data</th></tr></thead>
+      <tbody>{% for row in talks %}<tr><td class="break">{% endpoint row.destination row.destination_port names %}</td><td>{{ row.destination_port|service|default:row.protocol }}</td><td class="num">{{ row.bytes|amount }}</td></tr>{% endfor %}</tbody>
+    </table></div>
+    <p class="small"><a href="{% url 'packets' %}?address={{ device.ip|urlencode }}">Its {{ packets }} stored packets</a></p>
+    {% else %}<p class="empty">No stored packets from it.</p>{% endif %}
+  </section>
+</div>
+
+{% if user.is_staff %}
+<section class="panel">
+  <h2>About this device</h2>
+  <form method="post" class="fields">
+    {% csrf_token %}
+    {{ form.as_div }}
+    <div class="row"><button class="primary">Save</button></div>
+  </form>
+  <form method="post" action="{% url 'forget_device' device.pk %}" data-confirm="Forget {{ device }} and its history?">
+    {% csrf_token %}<p class="small"><button class="link">Forget this device</button> <span class="muted">Deletes its history. It counts as new if it comes back.</span></p>
+  </form>
+</section>
+{% endif %}
+{% endblock %}

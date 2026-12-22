@@ -1,0 +1,15 @@
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "C4", "SIM", "DJ"]
+ignore = [
+  "S110",  # broken input from the network is expected and dropped
+  "DJ008", # most models are never shown as text
+]
+
+[tool.ruff.lint.per-file-ignores]
+"monitor/tests/*" = ["S"]
+"monitor/migrations/*" = ["E501"]
+"monitor/management/commands/demo.py" = ["E501"]

@@ -2,43 +2,24 @@ from django.urls import path
 
 from . import views
 
-app_name = "monitor"
-
 urlpatterns = [
-    # Dashboard
-    path("", views.dashboard_view, name="dashboard"),
-    # System Stats
-    path("system-stats/", views.system_stats_view, name="system_stats"),
-    path("system-stats-json/", views.system_stats_json, name="system_stats_json"),
-    path(
-        "system-stats-history/",
-        views.system_stats_history_view,
-        name="system_stats_history",
-    ),
-    # Packet Capture
-    path("start-sniffing/", views.start_sniffing_view, name="start_sniffing"),
-    path("packet-history/", views.packet_history_view, name="packet_history"),
-    path(
-        "packet-history/export/csv/",
-        views.export_packets_csv,
-        name="export_packets_csv",
-    ),
-    path(
-        "packet-history/export/json/",
-        views.export_packets_json,
-        name="export_packets_json",
-    ),
-    # Analysis
-    path("network-analysis/", views.network_analysis_view, name="network_analysis"),
-    path("anomalies/", views.anomalies_view, name="anomalies"),
-    # Alerts
-    path("alerts/", views.alert_dashboard, name="alert_dashboard"),
-    path("alerts/thresholds/", views.manage_thresholds, name="manage_thresholds"),
-    path(
-        "alerts/acknowledge/<int:alert_id>/",
-        views.acknowledge_alert,
-        name="acknowledge_alert",
-    ),
-    path("alerts/resolve/<int:alert_id>/", views.resolve_alert, name="resolve_alert"),
-    path("alerts/test/", views.test_alert, name="test_alert"),
+    path("", views.dashboard, name="dashboard"),
+    path("devices/", views.devices, name="devices"),
+    path("devices/<int:pk>/", views.device, name="device"),
+    path("devices/<int:pk>/forget/", views.forget_device, name="forget_device"),
+    path("traffic/", views.traffic, name="traffic"),
+    path("sites/", views.sites, name="sites"),
+    path("packets/", views.packets, name="packets"),
+    path("packets/export.<str:kind>", views.export_packets, name="export_packets"),
+    path("alerts/", views.alerts, name="alerts"),
+    path("alerts/resolve-all/", views.resolve_all, name="resolve_all"),
+    path("alerts/<int:pk>/", views.alert_action, name="alert_action"),
+    path("system/", views.system, name="system"),
+    path("settings/", views.settings_page, name="settings"),
+    path("settings/pause/", views.pause, name="pause"),
+    path("settings/rules/<int:pk>/delete/", views.delete_rule, name="delete_rule"),
+    path("settings/blocklist/<int:pk>/delete/", views.delete_block, name="delete_block"),
+    path("settings/test-notification/", views.test_notification, name="test_notification"),
+    path("api/live/", views.live, name="live"),
+    path("api/charts/", views.charts, name="charts"),
 ]

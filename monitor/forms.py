@@ -1,68 +1,128 @@
+import re
+from ipaddress import ip_address
+
 from django import forms
+from django.core.exceptions import ValidationError
+from django.db.models import Q
 
-from .models import AlertThreshold
+from .detect import parse_block_value
+from .models import AgentStatus, Alert, Config, Device, Rule
+
+PROTOCOLS = ("TCP", "UDP", "ICMP", "ARP", "OTHER")
 
 
-class AlertThresholdForm(forms.ModelForm):
+def complete_address(text):
+    """The address in its normal spelling, or nothing when this is not a whole address."""
+    try:
+        return str(ip_address(text))
+    except ValueError:
+        return ""
+
+
+class PacketFilter(forms.Form):
+    address = forms.CharField(
+        required=False,
+        max_length=45,
+        widget=forms.TextInput(attrs={"placeholder": "192.168.1.20 or 192.168."}),
+    )
+    port = forms.IntegerField(required=False, min_value=0, max_value=65535)
+    protocol = forms.ChoiceField(required=False, choices=[("", "Any"), *((p, p) for p in PROTOCOLS)])
+
+    def clean_address(self):
+        address = self.cleaned_data["address"].strip().lower()
+        if not re.fullmatch(r"[0-9a-f:.]*", address):
+            raise ValidationError("Enter an address or the start of one.")
+        return address
+
+    def apply(self, packets):
+        """Narrows the packets down. An invalid field is reported by the form and left out here."""
+        data = self.cleaned_data if self.is_bound and self.is_valid() else getattr(self, "cleaned_data", {})
+        if address := data.get("address"):
+            how = "" if (whole := complete_address(address)) else "__startswith"
+            sides = Q((f"source{how}", whole or address)) | Q((f"destination{how}", whole or address))
+            packets = packets.filter(sides)
+        if (port := data.get("port")) is not None:
+            packets = packets.filter(Q(source_port=port) | Q(destination_port=port))
+        if protocol := data.get("protocol"):
+            packets = packets.filter(protocol=protocol)
+        return packets
+
+
+class DeviceForm(forms.ModelForm):
     class Meta:
-        model = AlertThreshold
-        fields = [
-            "name",
-            "metric",
-            "threshold_value",
-            "severity",
-            "enabled",
-            "email_notification",
-            "notification_email",
-            "description",
-        ]
-        widgets = {
-            "name": forms.TextInput(
-                attrs={"class": "form-control", "placeholder": "Enter threshold name"}
-            ),
-            "metric": forms.Select(attrs={"class": "form-control"}),
-            "threshold_value": forms.NumberInput(
-                attrs={"class": "form-control", "min": "0", "max": "100", "step": "0.1"}
-            ),
-            "severity": forms.Select(attrs={"class": "form-control"}),
-            "enabled": forms.CheckboxInput(attrs={"class": "form-check-input"}),
-            "email_notification": forms.CheckboxInput(
-                attrs={"class": "form-check-input", "id": "email_notification"}
-            ),
-            "notification_email": forms.EmailInput(
-                attrs={
-                    "class": "form-control",
-                    "placeholder": "Enter email for notifications",
-                    "id": "notification_email_field",
-                }
-            ),
-            "description": forms.Textarea(
-                attrs={
-                    "class": "form-control",
-                    "rows": 3,
-                    "placeholder": "Enter description for this alert threshold",
-                }
-            ),
+        model = Device
+        fields = ["name", "known"]
+        labels = {"known": "I know this device"}
+
+
+class RuleForm(forms.ModelForm):
+    class Meta:
+        model = Rule
+        fields = ["metric", "threshold", "minutes", "severity"]
+        labels = {"metric": "When", "threshold": "Reaches", "minutes": "For minutes"}
+
+
+class AlertForm(forms.ModelForm):
+    class Meta:
+        model = Alert
+        fields = ["notes"]
+        widgets = {"notes": forms.Textarea(attrs={"rows": 2})}
+
+
+class ConfigForm(forms.ModelForm):
+    interfaces = forms.MultipleChoiceField(
+        required=False,
+        widget=forms.CheckboxSelectMultiple,
+        help_text="None ticked means the one that leads to the internet.",
+    )
+
+    class Meta:
+        model = Config
+        fields = ["interfaces", "bpf", "record_sites", "max_packets", "keep_days"]
+        labels = {
+            "record_sites": "Record the names of the sites devices visit",
+            "max_packets": "Packets to keep",
+            "keep_days": "Days of history to keep",
+        }
+        help_texts = {
+            "bpf": "tcpdump syntax, for example: not port 22. Empty captures everything.",
+            "max_packets": "The oldest go first. Charts keep their totals.",
+            "keep_days": "Totals by protocol stay for two months, to compare one with the other.",
         }
 
-    def clean(self):
-        cleaned_data = super().clean()
-        email_notification = cleaned_data.get("email_notification")
-        notification_email = cleaned_data.get("notification_email")
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        names = dict.fromkeys([*AgentStatus.load().available, *self.instance.interfaces])
+        self.fields["interfaces"].choices = [(name, name) for name in names]
 
-        if email_notification and not notification_email:
-            raise forms.ValidationError(
-                "Email address is required when email notification is enabled."
-            )
+    def clean_bpf(self):
+        # This text reaches a process with administrator rights, so only what filters are made of.
+        bpf = self.cleaned_data["bpf"].strip()
+        if not re.fullmatch(r"[\w\s.:/()<>=!&|\[\]+*-]*", bpf, re.ASCII):
+            raise ValidationError("That has characters a capture filter never needs.")
+        return bpf
 
-        threshold_value = cleaned_data.get("threshold_value")
-        if threshold_value is not None:
-            if threshold_value < 0 or threshold_value > 100:
-                raise forms.ValidationError(
-                    "Threshold value must be between 0 and 100."
-                )
 
-        return cleaned_data
+class BlockForm(forms.Form):
+    entries = forms.CharField(
+        label="Add addresses, networks or domains",
+        widget=forms.Textarea(attrs={"rows": 4, "placeholder": "203.0.113.7\n198.51.100.0/24\nads.example.com"}),
+        help_text="One per line, up to 10 MB at a time. Lists in hosts file format work too. "
+        "A domain covers its subdomains.",
+    )
 
-    class Media:
-        js = ("js/alert_threshold_form.js",)
+    def clean_entries(self):
+        values, wrong = set(), []
+        for number, line in enumerate(self.cleaned_data["entries"].splitlines(), 1):
+            words = re.split("[#!]", line)[0].split()  # hosts files comment with one, ad lists with the other
+            if len(words) > 1 and complete_address(words[0]):  # an address and its names, some of them local
+                words = [w for w in words[1:] if "." in w and w != "localhost.localdomain" and not complete_address(w)]
+            elif words:
+                words = [" ".join(words)]
+            try:
+                values.update(map(parse_block_value, words))
+            except ValueError as error:
+                wrong.append(f"Line {number}: {error}")
+        if wrong:
+            raise ValidationError(wrong[:5])
+        return values

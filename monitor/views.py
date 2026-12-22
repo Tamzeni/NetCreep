@@ -1,383 +1,487 @@
 import csv
 import json
-import logging
-import threading
+import time
 from datetime import timedelta
-import os
+from functools import wraps
+from itertools import chain
+from threading import BoundedSemaphore
 
 from django.contrib import messages
-from django.core.serializers.json import DjangoJSONEncoder
-from django.db.models import Count, Q, Sum
-from django.http import HttpResponse, JsonResponse
+from django.core.cache import cache
+from django.core.exceptions import PermissionDenied
+from django.core.paginator import Paginator
+from django.db import IntegrityError, transaction
+from django.db.models import Avg, Count, F, Max, Min, Q, Sum
+from django.db.models.functions import Least
+from django.http import Http404, JsonResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404, redirect, render
+from django.urls import reverse
 from django.utils import timezone
-import psutil
+from django.views.decorators.http import require_POST, require_safe
 
-from .alert_service import check_threshold
-from .forms import AlertThresholdForm
-from .models import Alert, AlertThreshold, NetworkAnomaly, Packet, SystemStat
-from .sniffer import start_sniffing
-from .system_monitor import get_system_stats
+from netcreep import __version__
 
-logger = logging.getLogger(__name__)
+from .alerts import channels, notify
+from .forms import AlertForm, BlockForm, ConfigForm, DeviceForm, PacketFilter, RuleForm
+from .models import (
+    AgentStatus,
+    Alert,
+    BlockEntry,
+    Config,
+    Device,
+    DeviceTraffic,
+    Packet,
+    Rule,
+    Site,
+    SystemStat,
+    Traffic,
+)
+from .templatetags.netcreep import service
+
+# Name: (minutes covered, minutes per point on a chart)
+RANGES = {"1h": (60, 1), "24h": (1440, 15), "7d": (10080, 120), "30d": (43200, 480)}
 
 
-def dashboard_view(request):
-    """Main dashboard view showing system overview."""
-    recent_packets = Packet.objects.all().order_by("-timestamp")[:10]
+def staff_only(view):
+    """Everybody signed in may look. Only staff may change things."""
 
-    # Format the packets for better display
-    formatted_packets = []
-    for packet in recent_packets:
-        formatted_packets.append(
-            {
-                "timestamp": packet.timestamp,
-                "protocol": packet.protocol,
-                "source": f"{packet.source_ip}:{packet.source_port}"
-                if packet.source_port
-                else packet.source_ip,
-                "destination": f"{packet.destination_ip}:{packet.destination_port}"
-                if packet.destination_port
-                else packet.destination_ip,
-                "size": packet.packet_size,
-                "summary": str(packet),
-            }
-        )
+    @wraps(view)
+    def guarded(request, *args, **kwargs):
+        if not request.user.is_staff:
+            raise PermissionDenied
+        return view(request, *args, **kwargs)
 
-    context = {
-        "recent_packets": formatted_packets,
-        "packet_count": Packet.objects.count(),
-        "latest_stats": SystemStat.objects.last(),
+    return require_POST(guarded)
+
+
+def shell(request):
+    """What every page's frame needs (a context processor)."""
+    if not request.user.is_authenticated:
+        return {}
+    return {
+        "agent": AgentStatus.load(),
+        "config": Config.load(),
+        "open_alerts": Alert.objects.filter(status=Alert.Status.OPEN).count(),
     }
-    return render(request, "monitor/dashboard.html", context)
 
 
-sniffing_thread = None
-sniffing_active = False
-capture_manager = None
+def chosen_range(request):
+    name = request.GET.get("range", "24h")
+    return name if name in RANGES else "24h"
 
 
-def start_sniffing_view(request):
-    global sniffing_thread, sniffing_active, capture_manager
+def device_names():
+    """What to call an address. When several devices use it: the one seen last, but while the one you named or know is
+    around, nobody else gets to put a name on its traffic."""
+    found = Device.objects.exclude(ip=None)
+    return {
+        d.ip: str(d)
+        for d in sorted(found, key=lambda d: (d.online and d.name != "", d.online and d.known, d.last_seen))
+    }
 
+
+def share(rows, field):
+    """Adds each row's size next to the biggest, for the bars in the tables."""
+    top = max((row[field] for row in rows), default=0) or 1
+    for row in rows:
+        row["share"] = round(100 * row[field] / top, 1)
+    return rows
+
+
+# Pages
+
+
+@require_safe
+def dashboard(request):
+    start = int(time.time() // 60) - 60
+    used = Sum("devicetraffic__bytes_in", default=0) + Sum("devicetraffic__bytes_out", default=0)
+    busiest = Device.objects.filter(devicetraffic__minute__gte=start).annotate(used=used).order_by("-used")[:6]
+    rows = share([{"device": d, "used": d.used} for d in busiest], "used")
+    context = {
+        "alerts": Alert.objects.filter(status=Alert.Status.OPEN)[:5],
+        "busiest": rows,
+        "devices_online": Device.objects.filter(last_seen__gte=timezone.now() - timedelta(minutes=10)).count(),
+        "devices_total": Device.objects.count(),
+    }
+    return render(request, "dashboard.html", context)
+
+
+@require_safe
+def devices(request):
+    page = Paginator(Device.objects.order_by("known", "-last_seen", "pk"), 100).get_page(request.GET.get("page"))
+    return render(request, "devices.html", {"page": page})
+
+
+def device(request, pk):
+    item = get_object_or_404(Device, pk=pk)
+    form = DeviceForm(request.POST or None, instance=item)
     if request.method == "POST":
-        action = request.POST.get("action")
-
-        try:
-            if action == "start" and not sniffing_active:
-                sniffing_active = True
-                capture_manager = start_sniffing()
-                if capture_manager:
-                    logger.info("Packet capture started successfully")
-                    return JsonResponse({"status": "success", "message": "Packet sniffing started!"})
-                else:
-                    sniffing_active = False
-                    return JsonResponse(
-                        {"status": "error", "message": "Failed to start packet capture"},
-                        status=500
-                    )
-
-            elif action == "stop" and sniffing_active:
-                if capture_manager:
-                    capture_manager.stop_capture()
-                sniffing_active = False
-                logger.info("Packet capture stopped")
-                return JsonResponse({"status": "success", "message": "Packet sniffing stopped!"})
-
-        except Exception as e:
-            logger.error(f"Error in packet capture: {e}", exc_info=True)
-            sniffing_active = False
-            return JsonResponse(
-                {"status": "error", "message": str(e)},
-                status=500
-            )
-
-    # Get interface list for the template
-    available_interfaces = []
-    try:
-        if os.name == 'nt':  # Windows
-            from scapy.arch.windows import get_windows_if_list
-            interfaces = get_windows_if_list()
-            available_interfaces = [iface['name'] for iface in interfaces if iface['name']]
-        else:
-            available_interfaces = [
-                iface
-                for iface, addrs in psutil.net_if_addrs().items()
-                if any(addr.family == 2 for addr in addrs)
-            ]
-    except Exception as e:
-        logger.error(f"Error getting interfaces: {e}")
-        available_interfaces = ["Wi-Fi"]
-
-    return render(request, "monitor/start_sniffing.html", {
-        "sniffing_active": sniffing_active,
-        "available_interfaces": available_interfaces
-    })
-
-
-def system_stats_view(request):
-    try:
-        stats = get_system_stats()
-        logger.debug(f"Retrieved stats: {stats}")  # Log the stats
-        return render(request, "monitor/system_stats.html", {"stats": stats})
-    except Exception as e:
-        logger.error(f"Error in system_stats_view: {str(e)}", exc_info=True)
-        return HttpResponse(f"An error occurred: {str(e)}", status=500)
-
-
-def packet_history_view(request):
-    try:
-        packets = Packet.objects.order_by("-timestamp")[:1000]  # Limit to last 1000
-        return render(request, "monitor/packet_history.html", {"packets": packets})
-    except Exception as e:
-        logger.error(f"Error in packet_history_view: {str(e)}", exc_info=True)
-        return HttpResponse(f"Error: {str(e)}", status=500)
-
-
-def system_stats_history_view(request):
-    start_date = request.GET.get("start_date")
-    end_date = request.GET.get("end_date")
-    stats = SystemStat.objects.all().order_by("timestamp")
-
-    if start_date and end_date:
-        stats = stats.filter(timestamp__range=[start_date, end_date])
-
-    # Prepare data for charts
-    chart_data = {
-        "labels": [stat.timestamp.strftime("%Y-%m-%d %H:%M:%S") for stat in stats],
-        "cpu_data": [stat.cpu_usage for stat in stats],
-        "memory_data": [stat.memory_usage for stat in stats],
-        "disk_data": [stat.disk_usage for stat in stats],
-        "network_sent": [stat.bytes_sent for stat in stats],
-        "network_recv": [stat.bytes_recv for stat in stats],
-    }
-
-    # Convert to JSON for JavaScript
-    chart_data_json = json.dumps(chart_data, cls=DjangoJSONEncoder)
-
-    return render(
-        request,
-        "monitor/system_stats_history.html",
-        {
-            "stats": stats,
-            "chart_data_json": chart_data_json,
-        },
-    )
-
-
-def system_stats_json(request):
-    stats = get_system_stats()
-    return JsonResponse(stats)
-
-
-def anomalies_view(request):
-    recent_anomalies = NetworkAnomaly.objects.filter(resolved=False).order_by(
-        "-timestamp"
-    )[:10]
-    return render(
-        request, "monitor/anomalies.html", {"recent_anomalies": recent_anomalies}
-    )
-
-
-def get_protocol_distribution():
-    return (
-        Packet.objects.values("protocol").annotate(count=Count("id")).order_by("-count")
-    )
-
-
-def get_top_talkers():
-    return (
-        Packet.objects.values("source_ip")
-        .annotate(packet_count=Count("id"), total_bytes=Sum("packet_size"))
-        .order_by("-packet_count")[:10]
-    )
-
-
-def get_port_activity():
-    return (
-        Packet.objects.filter(destination_port__isnull=False)
-        .values("destination_port")
-        .annotate(count=Count("id"))
-        .order_by("-count")[:10]
-    )
-
-
-def network_analysis_view(request):
-    # Get protocol distribution
-    protocol_dist = list(
-        Packet.objects.values("protocol").annotate(count=Count("id")).order_by("-count")
-    )
-    print("Protocol Distribution:", protocol_dist)  # Debug print
-
-    # Get top talkers
-    top_talkers = list(
-        Packet.objects.values("source_ip")
-        .annotate(packet_count=Count("id"), total_bytes=Sum("packet_size"))
-        .exclude(source_ip__isnull=True)
-        .order_by("-packet_count")[:10]
-    )
-    print("Top Talkers:", top_talkers)  # Debug print
-
-    # Get port activity
-    port_activity = list(
-        Packet.objects.values("destination_port")
-        .annotate(count=Count("id"))
-        .exclude(destination_port__isnull=True)
-        .order_by("-count")[:10]
-    )
-    print("Port Activity:", port_activity)  # Debug print
-
-    # Create context with debug information
-    context = {
-        "protocol_distribution": json.dumps(protocol_dist, cls=DjangoJSONEncoder),
-        "top_talkers": json.dumps(top_talkers, cls=DjangoJSONEncoder),
-        "port_activity": json.dumps(port_activity, cls=DjangoJSONEncoder),
-        "debug_packet_count": Packet.objects.count(),  # Add total packet count
-    }
-
-    print("Context being sent to template:", context)  # Debug print
-    return render(request, "monitor/network_analysis.html", context)
-
-
-def alert_dashboard(request):
-    active_alerts = Alert.objects.filter(resolved=False)
-    resolved_alerts = Alert.objects.filter(resolved=True)
-    thresholds = AlertThreshold.objects.all()
-
-    context = {
-        "active_alerts": active_alerts,
-        "resolved_alerts": resolved_alerts,
-        "thresholds": thresholds,
-    }
-    return render(request, "monitor/alert_dashboard.html", context)
-
-
-def manage_thresholds(request):
-    if request.method == "POST":
-        form = AlertThresholdForm(request.POST)
+        if not request.user.is_staff:
+            raise PermissionDenied
         if form.is_valid():
-            form.save()
-            messages.success(request, "Alert threshold created successfully.")
-            return redirect("alert_dashboard")
+            # Named fields only: the agent is adding to the counters of the same row.
+            item.save(update_fields=form.cleaned_data)
+            messages.success(request, "Saved.")
+            return redirect("device", pk)
+    mine = Q(source=item.ip) | Q(destination=item.ip)
+    talks = (
+        Packet.objects.filter(source=item.ip)
+        .values("destination", "destination_port", "protocol")
+        .annotate(bytes=Sum("size"), packets=Count("id"))
+        .order_by("-bytes")[:10]
+    )
+    context = {
+        "device": item,
+        "device_key": str(pk),
+        "form": form,
+        "range": chosen_range(request),
+        "ranges": RANGES,
+        "sites": item.site_set.order_by("-last_seen")[:15],
+        "talks": share(list(talks), "bytes"),
+        "packets": Packet.objects.filter(mine).count(),
+        "names": device_names(),
+    }
+    return render(request, "device.html", context)
+
+
+@staff_only
+def forget_device(request, pk):
+    item = get_object_or_404(Device, pk=pk)
+    item.delete()
+    messages.success(request, f"{item} is forgotten. It counts as new if it comes back.")
+    return redirect("devices")
+
+
+@require_safe
+def traffic(request):
+    name = chosen_range(request)
+    span = RANGES[name][0]
+    now = int(time.time() // 60)
+
+    def totals(start, end):
+        rows = Traffic.objects.filter(minute__gt=start, minute__lte=end)
+        return rows.aggregate(bytes=Sum("bytes", default=0), packets=Sum("packets", default=0))
+
+    current, before = totals(now - span, now), totals(now - 2 * span, now - span)
+    first = Traffic.objects.aggregate(minute=Min("minute"))["minute"]
+    comparable = first is not None and first <= now - 2 * span + 1  # or it would be measured against a part
+    change = {
+        k: round(100 * (current[k] - before[k]) / before[k]) if comparable and before[k] else None for k in current
+    }
+
+    protocols = (
+        Traffic.objects.filter(minute__gt=now - span, bytes__gt=0)
+        .values("protocol")
+        .annotate(bytes=Sum("bytes"), packets=Sum("packets"))
+        .order_by("-bytes")
+    )
+    context = {
+        "range": name,
+        "ranges": RANGES,
+        "current": current,
+        "change": change,
+        "protocols": share(list(protocols), "bytes"),
+        "names": device_names(),
+        # Going through a million packets takes seconds, so not more than once a minute.
+        **cache.get_or_set(f"top-{name}", lambda: top_tables(span), 60),
+    }
+    return render(request, "traffic.html", context)
+
+
+def top_tables(span):
+    stored = Packet.objects.filter(time__gte=timezone.now() - timedelta(minutes=span))
+
+    def top(rows, *fields):
+        rows = rows.values(*fields).annotate(bytes=Sum("size"), packets=Count("id")).order_by("-bytes")[:10]
+        return share(list(rows), "bytes")
+
+    # The service sits on the lower of the two ports. The other one is made up for each connection.
+    ports = stored.annotate(port=Least("source_port", "destination_port")).filter(port__isnull=False)
+    return {
+        "sources": top(stored, "source"),
+        "destinations": top(stored, "destination"),
+        "ports": top(ports, "port", "protocol"),
+        "oldest": Packet.objects.aggregate(time=Min("time"))["time"],
+        "stored": stored.count(),
+    }
+
+
+@require_safe
+def sites(request):
+    text = request.GET.get("q", "").strip().lower()[:253]
+    found = Site.objects.filter(name__contains=text) if text else Site.objects.all()
+    rows = (
+        found.values("name")
+        .annotate(total=Sum("count"), clients=Count("id"), last=Max("last_seen"))
+        .order_by("-total", "name")
+    )
+    page = Paginator(rows, 50).get_page(request.GET.get("page"))
+    who = {}
+    for site in Site.objects.filter(name__in=[row["name"] for row in page]).select_related("device"):
+        who.setdefault(site.name, []).append(site)
+    for row in page:
+        row["who"] = who.get(row["name"], [])[:4]
+        row["more"] = row["clients"] - len(row["who"])
+    return render(request, "sites.html", {"page": page, "q": text})
+
+
+def filtered_packets(request):
+    form = PacketFilter(request.GET)
+    return form, form.apply(Packet.objects.order_by("-id"))
+
+
+@require_safe
+def packets(request):
+    form, rows = filtered_packets(request)
+    page = Paginator(rows, 100).get_page(request.GET.get("page"))
+    return render(request, "packets.html", {"form": form, "page": page, "names": device_names()})
+
+
+class Echo:
+    def write(self, value):
+        return value
+
+
+exports = BoundedSemaphore(2)
+
+
+class Export:
+    """A file on its way out. It holds a server thread until the browser has taken all of it, and there are few threads,
+    so no more than two at a time."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    def __iter__(self):
+        return iter(self.lines)
+
+    def close(self):
+        exports.release()
+
+
+def in_turns(rows, *fields):
+    """Reads in short turns: SQLite cannot tidy up its log during a long one, however slow the browser."""
+    last = None
+    while turn := list((rows.filter(id__lt=last) if last else rows).values_list("id", *fields)[:2000]):
+        yield from (row[1:] for row in turn)
+        last = turn[-1][0]
+
+
+@require_safe
+def export_packets(request, kind):
+    form, rows = filtered_packets(request)
+    if not form.is_valid():
+        raise Http404
+    fields = ["time", "protocol", "source", "source_port", "destination", "destination_port", "size"]
+    rows = ((row[0].isoformat(), *row[1:]) for row in in_turns(rows, *fields))
+    if kind == "csv":
+        lines, content_type = map(csv.writer(Echo()).writerow, chain([fields], rows)), "text/csv"
+    elif kind == "json":
+        lines, content_type = json_lines(fields, rows), "application/json"
     else:
-        form = AlertThresholdForm()
-
-    thresholds = AlertThreshold.objects.all()
-    return render(
-        request,
-        "monitor/manage_thresholds.html",
-        {"form": form, "thresholds": thresholds},
+        raise Http404
+    if not exports.acquire(blocking=False):
+        messages.error(request, "Two exports are still running. Try again when one of them has finished.")
+        return redirect(f"{reverse('packets')}?{request.GET.urlencode()}")
+    name = f"packets-{timezone.now():%Y%m%d-%H%M%S}.{kind}"
+    return StreamingHttpResponse(
+        Export(lines), content_type=content_type, headers={"Content-Disposition": f'attachment; filename="{name}"'}
     )
 
 
-def acknowledge_alert(request, alert_id):
-    alert = get_object_or_404(Alert, id=alert_id)
+def json_lines(fields, rows):
+    before = "[\n"
+    for row in rows:
+        yield before + json.dumps(dict(zip(fields, row, strict=True)))
+        before = ",\n"
+    yield "\n]\n" if before == ",\n" else "[]\n"
+
+
+@require_safe
+def alerts(request):
+    status = request.GET.get("status", Alert.Status.OPEN)
+    if status not in Alert.Status.values:
+        status = Alert.Status.OPEN
+    counts = dict(Alert.objects.order_by().values_list("status").annotate(Count("id")))
+    tabs = [(value, label, counts.get(value, 0)) for value, label in Alert.Status.choices]
+    page = Paginator(Alert.objects.filter(status=status), 25).get_page(request.GET.get("page"))
+    return render(request, "alerts.html", {"page": page, "tabs": tabs, "status": status})
+
+
+@staff_only
+def alert_action(request, pk):
+    alert = get_object_or_404(Alert, pk=pk)
+    form = AlertForm(request.POST, instance=alert)
+    before, status = alert.status, request.POST.get("status")
+    back = redirect(f"{reverse('alerts')}?status={before}")
+    if status not in Alert.Status.values or not form.is_valid():
+        messages.error(request, "That could not be saved.")
+        return back
+    if status != before:
+        alert.status = status
+        alert.handled_by, alert.handled_at = request.user.get_username(), timezone.now()
+    try:
+        with transaction.atomic():
+            alert.save(update_fields=["status", "notes", "handled_by", "handled_at"])
+    except IntegrityError:  # one_active_alert
+        messages.error(request, "The same thing has happened again since, so there already is an alert for it.")
+        return back
+    messages.success(request, f"{alert.get_status_display() if status != before else 'Note saved'}: {alert.title}")
+    return back
+
+
+@staff_only
+def resolve_all(request):
+    count = Alert.objects.filter(status=Alert.Status.OPEN).update(
+        status=Alert.Status.RESOLVED, handled_by=request.user.get_username(), handled_at=timezone.now()
+    )
+    messages.success(request, f"Resolved {count} alert{'' if count == 1 else 's'}.")
+    return redirect("alerts")
+
+
+@require_safe
+def system(request):
+    context = {"range": chosen_range(request), "ranges": RANGES, "version": __version__}
+    return render(request, "system.html", context)
+
+
+def settings_page(request):
+    config = Config.load()
+    forms = {"config": ConfigForm(instance=config), "rule": RuleForm(), "block": BlockForm()}
     if request.method == "POST":
-        alert.acknowledged = True
-        alert.acknowledged_by = request.user.username
-        alert.acknowledged_at = timezone.now()
-        alert.notes = request.POST.get("notes", "")
-        alert.save()
-        messages.success(request, "Alert acknowledged successfully.")
-    return redirect("alert_dashboard")
+        if not request.user.is_staff:
+            raise PermissionDenied
+        which = request.POST.get("form")
+        if which == "config":
+            forms["config"] = form = ConfigForm(request.POST, instance=config)
+        elif which == "rule":
+            forms["rule"] = form = RuleForm(request.POST)
+        elif which == "block":
+            forms["block"] = form = BlockForm(request.POST)
+        else:
+            raise Http404
+        if form.is_valid():
+            if which == "block":
+                rows = [BlockEntry(value=v) for v in form.cleaned_data["entries"]]
+                BlockEntry.objects.bulk_create(rows, ignore_conflicts=True, batch_size=500)
+            else:
+                form.save()
+            messages.success(request, "Saved. The agent follows within a few seconds.")
+            return redirect("settings")
+    entries = BlockEntry.objects.order_by("-id")
+    context = {
+        "forms": forms,
+        "rules": Rule.objects.order_by("metric", "threshold"),
+        "entries": entries[:50],
+        "entry_count": entries.count(),
+        "channels": channels(),
+    }
+    return render(request, "settings.html", context)
 
 
-def resolve_alert(request, alert_id):
-    alert = get_object_or_404(Alert, id=alert_id)
-    if request.method == "POST":
-        alert.resolved = True
-        alert.resolved_at = timezone.now()
-        alert.save()
-        messages.success(request, "Alert resolved successfully.")
-    return redirect("alert_dashboard")
+@staff_only
+def pause(request):
+    config = Config.load()
+    config.paused = request.POST.get("paused") == "1"
+    config.save(update_fields=["paused"])
+    messages.success(request, "Capture paused." if config.paused else "Capture resumed.")
+    return redirect("settings")
 
 
-def test_alert(request):
-    """Test function to trigger an alert"""
-    # Create a test threshold if it doesn't exist
-    threshold, created = AlertThreshold.objects.get_or_create(
-        name="High CPU Usage Test",
-        defaults={
-            "metric": "cpu_usage",
-            "threshold_value": 80.0,
-            "severity": "high",
-            "enabled": True,
-            "email_notification": True,
-            "notification_email": "test@example.com",
-            "description": "Test alert for CPU usage above 80%",
-        },
+@staff_only
+def delete_rule(request, pk):
+    get_object_or_404(Rule, pk=pk).delete()
+    messages.success(request, "Rule deleted.")
+    return redirect("settings")
+
+
+@staff_only
+def delete_block(request, pk):
+    entry = get_object_or_404(BlockEntry, pk=pk)
+    entry.delete()
+    messages.success(request, f"{entry.value} is off the blocklist.")
+    return redirect("settings")
+
+
+@staff_only
+def test_notification(request):
+    problems = notify("info", "Test notification", "If you can read this, alerts will reach you.")
+    for problem in problems:
+        messages.error(request, problem)
+    if not channels():
+        messages.error(request, "No webhook or email is set up. See .env.example.")
+    elif not problems:
+        messages.success(request, "Sent. Check that it arrived.")
+    return redirect("settings")
+
+
+# Data for the scripts in static/app.js
+
+
+@require_safe
+def live(request):
+    status = AgentStatus.load()
+    names = device_names()
+    rows = Packet.objects.order_by("-id")[:12]
+    return JsonResponse(
+        {
+            "running": status.running,
+            "capturing": status.capturing,
+            "error": status.error,
+            "live": status.live if status.running else {},
+            "open_alerts": Alert.objects.filter(status=Alert.Status.OPEN).count(),
+            "packets": [
+                {
+                    "id": p.id,
+                    "time": p.time.isoformat(),
+                    "protocol": p.protocol,
+                    "source": names.get(p.source, p.source),
+                    "destination": names.get(p.destination, p.destination),
+                    "service": service(p.destination_port) or service(p.source_port) or "",
+                    "size": p.size,
+                }
+                for p in rows
+            ],
+        }
     )
 
-    # Simulate a high CPU value
-    check_threshold("cpu_usage", 85.0)
 
-    messages.success(
-        request,
-        "Test alert has been triggered. Check the console for the email output.",
-    )
-    return redirect("alert_dashboard")
+def by_slot(rows, slots, field):
+    found = dict(rows.values_list("slot", field))
+    return [found.get(slot) for slot in slots]
 
 
-def export_packets_csv(request):
-    response = HttpResponse(content_type="text/csv")
-    response[
-        "Content-Disposition"
-    ] = f'attachment; filename="packet_history_{timezone.now().strftime("%Y%m%d_%H%M%S")}.csv"'
+@require_safe
+def charts(request):
+    """Evenly spaced points for the chosen range. Network figures are bytes per second. No value means that nothing
+    was recorded then, which is not the same as no traffic."""
+    span, step = RANGES[chosen_range(request)]
+    end = int(time.time() // 60) - 1  # the last minute that is complete
+    slots = range((end - span) // step + 1, end // step + 1)
+    covered = {"minute__gte": slots[0] * step, "minute__lte": end}
+    data = {"times": [slot * step * 60 for slot in slots], "step": step * 60}
 
-    writer = csv.writer(response)
-    writer.writerow(
-        [
-            "Timestamp",
-            "Protocol",
-            "Source IP",
-            "Source Port",
-            "Destination IP",
-            "Destination Port",
-            "Size",
-            "Summary",
-        ]
-    )
+    def slotted(model, **where):
+        return model.objects.filter(**covered, **where).annotate(slot=F("minute") / step).values("slot")
 
-    packets = Packet.objects.all().order_by("-timestamp")
-    for packet in packets:
-        writer.writerow(
-            [
-                packet.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                packet.protocol,
-                packet.source_ip,
-                packet.source_port,
-                packet.destination_ip,
-                packet.destination_port,
-                packet.packet_size,
-                str(packet),
-            ]
-        )
+    recorded = set(slotted(Traffic).values_list("slot", flat=True).distinct())  # it has a row for a quiet minute too
 
-    return response
+    def rate(rows, field):
+        totals = by_slot(rows.annotate(total=Sum(field)), slots, "total")
+        # The newest slot is still filling up: divide by the part of it that has passed.
+        seconds = [60 * (min((slot + 1) * step - 1, end) - slot * step + 1) for slot in slots]
+        parts = zip(slots, totals, seconds, strict=True)
+        return [(total or 0) / s if total is not None or slot in recorded else None for slot, total, s in parts]
 
+    if pk := request.GET.get("device"):
+        # Totals by protocol stay longer than the history of devices.
+        recorded = {slot for slot in recorded if slot * step >= end - Config.load().keep_days * 1440}
+        rows = slotted(DeviceTraffic, device_id=int(pk) if pk.isdecimal() and len(pk) < 19 else 0)
+        return JsonResponse(data | {"down": rate(rows, "bytes_in"), "up": rate(rows, "bytes_out")})
 
-def export_packets_json(request):
-    packets = Packet.objects.all().order_by("-timestamp")
-    packet_list = []
-
-    for packet in packets:
-        packet_list.append(
-            {
-                "timestamp": packet.timestamp.strftime("%Y-%m-%d %H:%M:%S"),
-                "protocol": packet.protocol,
-                "source_ip": packet.source_ip,
-                "source_port": packet.source_port,
-                "destination_ip": packet.destination_ip,
-                "destination_port": packet.destination_port,
-                "size": packet.packet_size,
-                "summary": str(packet),
-            }
-        )
-
-    response = HttpResponse(
-        json.dumps(packet_list, indent=2), content_type="application/json"
-    )
-    response[
-        "Content-Disposition"
-    ] = f'attachment; filename="packet_history_{timezone.now().strftime("%Y%m%d_%H%M%S")}.json"'
-    return response
+    for field in ("cpu", "memory", "disk", "download", "upload"):
+        data[field] = by_slot(slotted(SystemStat).annotate(mean=Avg(field)), slots, "mean")
+    data["tcp"] = rate(slotted(Traffic, protocol="TCP"), "bytes")
+    data["udp"] = rate(slotted(Traffic, protocol="UDP"), "bytes")
+    data["other"] = rate(slotted(Traffic, protocol__in=("ICMP", "ARP", "OTHER")), "bytes")
+    return JsonResponse(data)

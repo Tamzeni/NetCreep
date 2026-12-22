@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}System{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>System</h1>
+  {% include "parts/ranges.html" %}
+</div>
+<p class="muted">The machine the agent runs on.</p>
+<dl class="tiles">
+  <div class="tile"><dt>CPU</dt><dd data-live="cpu">-</dd></div>
+  <div class="tile"><dt>Memory</dt><dd data-live="memory">-</dd></div>
+  <div class="tile"><dt>Disk</dt><dd data-live="disk">-</dd></div>
+</dl>
+{% url "charts" as charts_url %}
+{% with charts_url|add:"?range="|add:range as src %}
+<section class="panel">{% include "parts/chart.html" with unit="percent" lines="cpu:CPU,memory:Memory,disk:Disk" title="Load" %}</section>
+<section class="panel">{% include "parts/chart.html" with unit="rate" lines="download:Download,upload:Upload" title="Network speed" %}</section>
+{% endwith %}
+<p class="small muted">NetCreep {{ version }}</p>
+{% endblock %}

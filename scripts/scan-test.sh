@@ -29,5 +29,6 @@ try allowed "the .env template" .env.example "NETCREEP_DEBUG=False"
 try allowed "documentation addresses" a.py "'203.0.113.7', '192.168.1.20', '02:00:00:00:00:01'"
 try allowed "ordinary code"     a.py "import os  # Django 6.1.4, scapy 2.8.0"
 echo "hi someone@""gmail.com" > m; if scripts/scan.sh message m >/dev/null 2>&1; then echo "FAIL allowed: an email in a message"; bad=1; else echo "ok   blocked: an email in a message"; fi
+echo "Signed-off-by: dependabot[bot] <support@github.com>" > m; if scripts/scan.sh message m >/dev/null 2>&1; then echo "ok   allowed: Dependabot's signature"; else echo "FAIL blocked: Dependabot's signature"; bad=1; fi
 git config user.email "someone@""gmail.com"; if scripts/scan.sh staged >/dev/null 2>&1; then echo "FAIL allowed: a real author email"; bad=1; else echo "ok   blocked: a real author email"; fi
 exit $bad

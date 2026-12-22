@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Not allowed{% endblock %}
+{% block body %}
+<div class="door"><main class="panel">
+  <h1>Your account can look but not change</h1>
+  <p>Only staff accounts can change things. An administrator can give yours that right under Users.</p>
+  <p><a href="{% url 'dashboard' %}">Back to the dashboard</a></p>
+</main></div>
+{% endblock %}

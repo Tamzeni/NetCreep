@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}Sites{% endblock %}
+{% block content %}
+<h1>Sites</h1>
+<form class="row panel" role="search">
+  <div><label for="q">Name contains</label><input id="q" name="q" value="{{ q }}" maxlength="253" autocomplete="off"></div>
+  <button class="primary">Search</button>
+  {% if q %}<a class="button" href="{% url 'sites' %}">Clear</a>{% endif %}
+</form>
+<section class="panel">
+  {% if page.object_list %}
+  <div class="scroll"><table>
+    <thead><tr><th>Site</th><th class="num">Times</th><th>Asked for by</th><th>Last</th></tr></thead>
+    <tbody>{% for row in page %}
+      <tr>
+        <td class="break">{{ row.name }}</td>
+        <td class="num">{{ row.total }}</td>
+        <td class="break">{% for site in row.who %}{% if site.device %}<a href="{% url 'device' site.device.pk %}">{{ site.device }}</a>{% else %}{{ site.client }}{% endif %}{% if not forloop.last %}, {% endif %}{% endfor %}{% if row.more > 0 %} and {{ row.more }} more{% endif %}</td>
+        <td class="nowrap">{{ row.last|when }}</td>
+      </tr>
+    {% endfor %}</tbody>
+  </table></div>
+  {% include "parts/pages.html" %}
+  {% elif q %}<p class="empty">No site name contains “{{ q }}”.</p>
+  {% elif not config.record_sites %}<p class="empty">Recording site names is off. Turn it on in <a href="{% url 'settings' %}">Settings</a>.</p>
+  {% else %}<p class="empty">No sites yet.</p>{% endif %}
+</section>
+<p class="small muted">Names come from DNS questions and the start of secure connections. Devices that encrypt both stay invisible here. NetCreep never sees what is on the pages.</p>
+{% endblock %}

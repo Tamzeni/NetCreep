@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% load netcreep %}
+{% block title %}Alerts{% endblock %}
+{% block content %}
+<div class="head">
+  <h1>Alerts</h1>
+  {% if user.is_staff and status == "open" and page.object_list %}
+  <form method="post" action="{% url 'resolve_all' %}" data-confirm="Resolve every open alert?">{% csrf_token %}<button>Resolve all</button></form>
+  {% endif %}
+</div>
+<nav class="tabs" aria-label="Alert status">
+  {% for value, label, count in tabs %}<a href="?status={{ value }}" {% if value == status %}aria-current="true"{% endif %}>{{ label }} ({{ count }})</a>{% endfor %}
+</nav>
+<section class="panel">
+  {% for alert in page %}
+  <article class="alert">
+    <h3>{{ alert.title }}</h3>
+    {% if alert.detail %}<p>{{ alert.detail }}</p>{% endif %}
+    <div class="meta">
+      <span class="severity {{ alert.severity }}">{{ alert.get_severity_display }}</span>
+      <span>{{ alert.get_kind_display }}</span>
+      <span>{{ alert.last_seen|when }}</span>
+      {% if alert.count > 1 %}<span>{{ alert.count }} times since {{ alert.first_seen|when }}</span>{% endif %}
+      {% if alert.handled_by %}<span>{{ alert.get_status_display }} by {{ alert.handled_by }}, {{ alert.handled_at|when }}</span>{% endif %}
+    </div>
+    {% if user.is_staff %}
+    <form method="post" action="{% url 'alert_action' alert.pk %}">
+      {% csrf_token %}
+      <input type="text" name="notes" value="{{ alert.notes }}" maxlength="2000" placeholder="Note" aria-label="Note on {{ alert.title }}">
+      <button name="status" value="{{ alert.status }}">Save note</button>{# first, so that Enter saves and nothing else #}
+      {% if alert.status == "open" %}<button name="status" value="seen">Acknowledge</button>{% endif %}
+      {% if alert.status != "resolved" %}<button name="status" value="resolved">Resolve</button>{% endif %}
+      {% if alert.status == "open" or alert.status == "seen" %}<button name="status" value="muted" title="Never tell me about this again">Mute</button>{% endif %}
+      {% if alert.status != "open" %}<button name="status" value="open">Reopen</button>{% endif %}
+    </form>
+    {% elif alert.notes %}<p class="small">{{ alert.notes }}</p>{% endif %}
+  </article>
+  {% empty %}<p class="empty">{% if status == "open" %}Nothing needs your attention.{% else %}None.{% endif %}</p>{% endfor %}
+  {% include "parts/pages.html" %}
+</section>
+<p class="small muted">A resolved alert comes back if the same thing happens again. A muted one keeps counting but stays quiet.</p>
+{% endblock %}

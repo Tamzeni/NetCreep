@@ -13,7 +13,7 @@ keywords = ["@"]
 regexTarget = "match"
 regexes = [
   '''@users\.noreply\.github\.com$''',
-  '''^(noreply|git)@github\.com$''',
+  '''^(noreply|git|support)@github\.com$''', # support@ signs Dependabot's commits
   '''@example\.(com|org)$''',
 ]
 
