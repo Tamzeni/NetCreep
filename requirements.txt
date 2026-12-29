@@ -2,7 +2,7 @@
 asgiref==3.14.0
 Django==6.1.4
 psutil==7.2.2
-python-dotenv==1.2.4
+python-dotenv==1.2.5
 scapy==2.8.0
 sqlparse==0.6.1
 waitress==3.0.2
